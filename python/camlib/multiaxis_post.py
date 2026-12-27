@@ -3796,7 +3796,15 @@ def _curve_gap(plan, a, b, read):
     turn1 = turn0 + abs(read.sweep_rad - plan.sweep_rad * (b - a))
     level = max(abs(_on_curve(plan, a)[k] - read.start[k]), abs(plan.end[k] - read.end[k]) if b == 1 else 0.0)
     slip += math.dist(read.end, _on_curve(read, 1.0))
-    return math.hypot(center + radius + r * turn1, level) + slip
+    whole = math.hypot(center + radius + r * turn1, level)
+    # At equal progress the difference of the two is, between two places, no farther from the line between what it is there
+    # than an eighth of its second derivative: places an eighth of a half turn apart tell what it is anywhere.
+    own, other = r * (plan.sweep_rad * (b - a)) ** 2, math.hypot(p, q) * read.sweep_rad**2
+    parts = max(1, math.ceil(abs(read.sweep_rad) / (math.pi / 8)))
+    near = max(
+        math.dist(_on_curve(plan, a + k / parts * (b - a)), _on_curve(read, k / parts)) for k in range(parts + 1)
+    )
+    return min(whole, near + (abs(own - other) + other * turn1) / (8 * parts**2)) + slip
 
 
 def _arc_terms(c, directions):
