@@ -45,6 +45,11 @@ use std::{
 };
 
 const DENSE_CELLS: usize = 64_000_000;
+/// A blank whose steering grid would have more cells than this is planned only
+/// where stock stands (`look_only_where_stock_stands`). Every pass and search
+/// goes over the whole grid: under this size that is quicker than finding out
+/// what stands.
+const WINDOW_CELLS: usize = 4_000_000;
 
 /// Fine-grid geometry shared by every layer of one roughing operation.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -3509,28 +3514,31 @@ impl EngagementFrontPlan {
         self.steered = bounds;
     }
     /// How far from standing stock this level looks at the steering grid,
-    /// beyond the margin every grid has round its box: along a routed link
-    /// (`choose_approach`: no longer than 18 r) and round it (`routed_link`:
-    /// no wider than 6.5 r), and along a ramp from the top of the stock.
+    /// beyond the margin every grid has round its box: round a routed link
+    /// between two places beside that stock (`routed_link`: at most 6.5 r
+    /// wider than the box of the two, which are a cutter radius from the
+    /// stock), and along a ramp from the top of the stock. Groups twice this
+    /// apart are hardly ever near enough for a link (`choose_approach`: 18 r
+    /// at most): from one to the next the cutter lifts.
     fn standing_reach(&self) -> f64 {
         let ramp = self.entry.ramp().map_or(0., |ramp| {
             (self.spec.max_mm[2] + self.ramp_clearance.unwrap_or(0.) - self.z).max(0.)
                 / metallic::tan(ramp.angle_rad)
         });
-        26. * self.r + ramp
+        9. * self.r + ramp
     }
     /// How far over a level a stock cell's upper bound must be for the cell to
     /// hold material: the last cut's own proof ends within this of it.
     fn material_guard(&self) -> f64 {
         16. * self.op.tolerance_mm
     }
-    /// Whether a steering grid over the whole blank is over the size one is
-    /// kept at (`grid_for`).
+    /// Whether a steering grid over the whole blank is over the size at which
+    /// it is worth asking where stock stands (`WINDOW_CELLS`).
     fn blank_is_large(&self, stock: &Stock) -> bool {
         let (c, margin) = self.lattice(stock);
         let side =
             |axis: usize| (self.spec.max_mm[axis] - self.spec.min_mm[axis] + 2. * margin) / c + 2.;
-        side(0) * side(1) > DENSE_CELLS as f64
+        side(0) * side(1) > WINDOW_CELLS as f64
     }
     /// The steering resolution, fine enough to resolve the target width, and
     /// the margin the grid has round what it covers (mm).
@@ -3565,10 +3573,16 @@ impl EngagementFrontPlan {
         let low = stock.spec().min_mm;
         let cells = stock.cells();
         let (c, _) = self.lattice(stock);
-        // Reachable cells are at least this far inside (`grid_clearance`: its
-        // half cells and shares outweigh what a distance between cell centres
-        // is out by).
-        let off = self.op.radial_allowance_mm + c;
+        // Reachable cells are at least this far inside. A cutter centre keeps
+        // `grid_clearance` from the cells outside the region, and the cutter
+        // reaches its radius less half a cell from there. The cell outside
+        // nearest to a wall is up to 1.12 cells behind it, which leaves a
+        // whole cell of the clearance's 1.625 and the half (a third of a cell
+        // less beside a needle thinner than a cell). The clearance's
+        // share for the outline's own error counts too: the walls an earlier
+        // operation left differ from this one's by that much, and a film as
+        // thin as that all round a part is out of reach.
+        let off = self.grid_clearance(c) - self.r - 0.625 * c;
         let mut edges = vec![];
         for part in &self.guides.source_region().definition().components {
             for ring in std::iter::once(&part.outer).chain(&part.holes) {
@@ -3683,19 +3697,59 @@ impl EngagementFrontPlan {
                 .iter()
                 .flat_map(|wall| wall_pieces(wall, self.r))
             {
-                if !wall_piece_is_clear(&scene, s, self.z, self.r, self.op.tolerance_mm, cancel)? {
+                if !self.wall_piece_is_done(&scene, stock, s, cancel)? {
+                    // (The cutter's centre runs outside a stock little wider
+                    // than the part: the nearest cell stands for it.)
                     for p in [s.a, s.b] {
-                        if let (Some((i, _)), Some((j, _))) =
-                            (span(p[0], p[0], 0, nx), span(p[1], p[1], 1, ny))
-                        {
-                            standing.push([i, j]);
-                        }
+                        let at = |k: usize, n: usize| {
+                            (((p[k] - low[k]) / step[k]).max(0.) as usize).min(n - 1)
+                        };
+                        standing.push([at(0, nx), at(1, ny)]);
                     }
                 }
             }
         }
         self.proof = Some((scene, cursor));
         Ok((standing, left))
+    }
+    /// Whether the cutter meets nothing worth a cut along the piece `s` of a
+    /// wall: no stock cell under it stands over the level, or the committed
+    /// sweeps have been there (`wall_piece_is_clear`). The sweeps are those
+    /// made along this axis; what was cut from another side shows in the
+    /// cells alone.
+    fn wall_piece_is_done(
+        &self,
+        scene: &EngagementScene,
+        stock: &Stock,
+        s: Stroke,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        let sagitta = s.arc.map_or(0., |(centre, sweep)| {
+            let radius = metallic::hypot(s.a[0] - centre[0], s.a[1] - centre[1]);
+            radius * (1. - metallic::cos((sweep / 2.).clamp(-PI, PI)))
+        });
+        let near = self.r - crate::entry::skin(self.op.tolerance_mm) + sagitta;
+        let top = self.z + self.material_guard();
+        let (step, low) = (stock.cell_widths_mm(), stock.spec().min_mm);
+        let size = stock.dimensions();
+        let span = |k: usize| {
+            let at = |v: f64| ((v - low[k]) / step[k]).floor().max(0.) as usize;
+            let (a, b) = (s.a[k].min(s.b[k]) - near, s.a[k].max(s.b[k]) + near);
+            at(a)..(at(b) + 1).min(size[k])
+        };
+        let stands = span(1).any(|j| {
+            span(0).any(|i| {
+                stock.cells()[j * size[0] + i].upper_mm > top && {
+                    // No farther than half the cell's diagonal from its middle.
+                    let middle = [i, j].map(|at| at as f64 + 0.5);
+                    let middle = [0, 1].map(|k| low[k] + middle[k] * step[k]);
+                    let half = metallic::hypot(step[0], step[1]) / 2.;
+                    crate::geometry::point_segment_distance_sq(middle, s.a, s.b)
+                        <= (near + half).powi(2)
+                }
+            })
+        });
+        Ok(!stands || wall_piece_is_clear(scene, s, self.z, self.r, self.op.tolerance_mm, cancel)?)
     }
     /// Whether the committed sweeps of `scene` went over `p` at this level.
     /// It steers the planner only: every stroke is still proven.
@@ -3767,7 +3821,11 @@ impl EngagementFrontPlan {
             }
             if let [only] = mine[..] {
                 let b = mm(&only);
-                if (0..2).all(|k| b[k] <= own[k] && b[k + 2] >= own[k + 2]) {
+                // (The region may go on past the stock, where nothing stands.)
+                let high = plan.spec.max_mm;
+                if (0..2).all(|k| {
+                    b[k] <= own[k].max(low[k]) && b[k + 2] >= own[k + 2].min(high[k] - step[k] / 2.)
+                }) {
                     continue;
                 }
             }
@@ -3791,6 +3849,19 @@ impl EngagementFrontPlan {
     /// The window being planned, if the level has windows.
     fn at_window(&self) -> Option<[f64; 4]> {
         self.windows.get(self.window).copied()
+    }
+    /// Whether the place `p` is the window's to cut, `p` being where stock is
+    /// or the cutter's centre. A side of the window on the edge of the stock
+    /// is open: the centre runs outside a stock little wider than the part,
+    /// and no other window has that place.
+    fn window_holds(&self, p: Point) -> bool {
+        const ON_EDGE: f64 = 1e-6;
+        self.at_window().is_none_or(|b| {
+            (0..2).all(|k| {
+                (b[k] <= p[k] || b[k] <= self.spec.min_mm[k] + ON_EDGE)
+                    && (p[k] < b[k + 2] || b[k + 2] >= self.spec.max_mm[k] - ON_EDGE)
+            })
+        })
     }
     /// Take the window nearest the cutter of those not done yet.
     fn choose_window(&mut self) {
@@ -3959,7 +4030,6 @@ impl EngagementFrontPlan {
         // fits where the room to the walls is the cutter radius and the
         // allowance; the cutter reaches its radius from there.
         let g = layer.g;
-        let window = self.at_window();
         let mut to_fit = None;
         let mut left = [0usize; 3];
         for k in 0..layer.stock_above.len() {
@@ -3970,11 +4040,8 @@ impl EngagementFrontPlan {
                 continue;
             }
             // (The grid goes on past its window, where another may count.)
-            if let Some(b) = window {
-                let p = g.center(k);
-                if (0..2).any(|k| p[k] < b[k] || p[k] >= b[k + 2]) {
-                    continue;
-                }
+            if !self.window_holds(g.center(k)) {
+                continue;
             }
             if layer.reachable[k] {
                 left[0] += 1;
@@ -7752,8 +7819,9 @@ impl EngagementFrontPlan {
     /// (`with_wall_runs`), after the level's passes are committed.
     ///
     /// The wall loops are those of `plan_walls`. Each is taken in pieces no
-    /// longer than the cutter is wide, and a piece the committed sweeps
-    /// prove clear cuts nothing (`wall_piece_is_clear`). The other pieces
+    /// longer than the cutter is wide, and a piece where no stock stands or
+    /// the committed sweeps prove clear cuts nothing (`wall_piece_is_done`).
+    /// The other pieces
     /// are joined into runs. Two runs are joined across the air between
     /// them when feeding through it takes no longer than the feed-rate
     /// descent of a new entry would (feed x (feed height - Z) / plunge
@@ -7783,14 +7851,7 @@ impl EngagementFrontPlan {
         }
         let (scene, cursor) = self.committed_scene(stock, cancel)?;
         // (The pieces in another window are cut from there.)
-        let window = self.at_window();
-        let in_window = |s: &Stroke| {
-            window.is_none_or(|b| {
-                [s.a, s.b]
-                    .iter()
-                    .any(|p| (0..2).all(|k| b[k] <= p[k] && p[k] <= b[k + 2]))
-            })
-        };
+        let in_window = |s: &Stroke| self.window_holds(s.a) || self.window_holds(s.b);
         let mut walls: Vec<Wall> = vec![];
         let mut failed = None;
         'loops: for wall in loops {
@@ -7805,7 +7866,7 @@ impl EngagementFrontPlan {
                     cuts.push(false);
                     continue;
                 }
-                match wall_piece_is_clear(&scene, *s, z, self.r, self.op.tolerance_mm, cancel) {
+                match self.wall_piece_is_done(&scene, stock, *s, cancel) {
                     Ok(clear) => cuts.push(!clear),
                     Err(e) => {
                         failed = Some(e);
@@ -11858,6 +11919,16 @@ mod tests {
         vertices: Option<serde_json::Value>,
         cell: f64,
     ) -> (EngagementFrontPlan, Stock) {
+        grid_plan_within(side, vertices, cell, None)
+    }
+
+    /// `grid_plan` with an outline that is out by up to `error` mm.
+    fn grid_plan_within(
+        side: f64,
+        vertices: Option<serde_json::Value>,
+        cell: f64,
+        error: Option<f64>,
+    ) -> (EngagementFrontPlan, Stock) {
         let mut value: serde_json::Value = serde_json::from_str(include_str!(
             "../../fixtures/operations/adaptive-pocket.json"
         ))
@@ -11868,6 +11939,9 @@ mod tests {
         value["stock"]["max_cells"] = (1 << 22).into();
         if let Some(vertices) = vertices {
             value["operations"][0]["region"]["components"][0]["outer"]["vertices"] = vertices;
+        }
+        if let Some(error) = error {
+            value["operations"][0]["region"]["boundary_error_mm"] = error.into();
         }
         let m: crate::stream::StreamManifest = serde_json::from_value(value).unwrap();
         let crate::pocket::Operation::AdaptivePocket(op) = m.operations[0].clone() else {
@@ -12073,6 +12147,151 @@ mod tests {
             assert!(off(i, 0, 110.).hypot(off(j, 1, 110.)) < 10.);
         }
         assert!(plan.standing_cells(&stock, &|| true).is_err());
+    }
+
+    /// Which cells count as standing is worked out without the grid, from
+    /// how far inside the outline the cutter ever reaches. That must hold
+    /// what the grid says for outlines at any angle, with corners both ways,
+    /// round ones, and ones that are out by some error.
+    #[test]
+    fn no_cell_the_grid_reaches_is_missed_whatever_the_outline() {
+        for (n, turn) in [(4, 0.), (4, 0.3), (3, 0.1), (7, 0.7), (48, 0.)] {
+            for (deep, error) in [(1., None), (1., Some(0.05)), (0.6, None), (0.6, Some(0.2))] {
+                // A polygon, or (`deep` under 1) a star with notches in it.
+                let points = if deep < 1. { 2 * n } else { n };
+                let at = |i: usize| {
+                    let far = if i % 2 == 1 { 24. * deep } else { 24. };
+                    let a = turn + TAU * i as f64 / points as f64;
+                    serde_json::json!([110.03 + far * a.cos(), 110.01 + far * a.sin(), 0.])
+                };
+                let outline = serde_json::Value::from_iter((0..points).map(at));
+                // Fine stock cells: a missed film shows as a missed cell.
+                let (mut plan, stock) = grid_plan_within(200., Some(outline), 0.25, error);
+                let (standing, _) = plan.standing_cells(&stock, &NeverCancelled).unwrap();
+                let standing: std::collections::HashSet<_> = standing.into_iter().collect();
+                plan.build_layer(&stock, &NeverCancelled).unwrap();
+                let step = stock.cell_widths_mm();
+                let layer = plan.layer.as_ref().unwrap();
+                let mut reached = 0;
+                for k in (0..layer.reachable.len()).filter(|&k| layer.reachable[k]) {
+                    let p = layer.g.center(k);
+                    let cell = [0, 1].map(|k| (p[k] / step[k]) as usize);
+                    assert!(
+                        standing.contains(&cell),
+                        "{n} {turn} {deep} {error:?} {p:?}"
+                    );
+                    reached += 1;
+                }
+                assert!(reached > 1000);
+            }
+        }
+    }
+
+    /// The walls one operation leaves differ from the next one's by the error
+    /// of their outlines. A film that thin all round a part is nothing the
+    /// cutter can be sent for; a thicker one is.
+    #[test]
+    fn a_film_within_the_outline_s_error_does_not_stand() {
+        let (a, b) = (10., 50.);
+        let error = 0.3;
+        let left_along_walls = |film: f64| {
+            let square = serde_json::json!([[a, a, 0.], [b, a, 0.], [b, b, 0.], [a, b, 0.]]);
+            let (mut plan, mut stock) = grid_plan_within(60., Some(square), 0.5, Some(error));
+            let m: crate::stream::StreamManifest = serde_json::from_str(include_str!(
+                "../../fixtures/operations/adaptive-pocket.json"
+            ))
+            .unwrap();
+            let tool = m.tools[0].prepare().unwrap();
+            let mut off = plan.r + plan.op.radial_allowance_mm + film;
+            while off < (b - a) / 2. + plan.r {
+                let (low, high) = ((a + off).min(30.), (b - off).max(30.));
+                let z = plan.z;
+                let round = [
+                    [low, low],
+                    [high, low],
+                    [high, high],
+                    [low, high],
+                    [low, low],
+                ];
+                for side in round.windows(2).filter(|s| s[0] != s[1]) {
+                    let motion = Motion {
+                        id: 0,
+                        operation: "before".into(),
+                        tool: m.tools[0].id.clone(),
+                        feed_mm_min: Some(100.),
+                        kind: MoveKind::Cut,
+                        curve: Curve::Line {
+                            start: [side[0][0], side[0][1], z],
+                            end: [side[1][0], side[1][1], z],
+                        },
+                        axis: Default::default(),
+                    };
+                    let delta = stock
+                        .preview_sweep(&tool, &motion, 1., m.sweep, &crate::stock::NEVER)
+                        .unwrap();
+                    stock.apply_delta(&delta).unwrap();
+                }
+                off += plan.r;
+            }
+            let (standing, left) = plan.standing_cells(&stock, &NeverCancelled).unwrap();
+            assert!(film > error || !left.is_empty(), "it is counted as left");
+            // (The cutter's radius stands in the corners either way.)
+            let step = stock.cell_widths_mm();
+            let far = |at: &&[usize; 2]| (0..2).any(|k| (at[k] as f64 * step[k] - 30.).abs() < 15.);
+            standing.iter().filter(far).count()
+        };
+        assert_eq!(left_along_walls(0.25), 0);
+        assert!(left_along_walls(0.6) > 100);
+    }
+
+    /// Stock cut away from another side leaves no sweep along this axis, only
+    /// low cells. A pass along a wall there would run through air.
+    #[test]
+    fn a_wall_whose_stock_is_gone_from_another_side_needs_no_pass() {
+        let square = serde_json::json!([
+            [10., 10., 0.],
+            [50., 10., 0.],
+            [50., 50., 0.],
+            [10., 50., 0.]
+        ]);
+        let (plan, stock) = grid_plan(60., Some(square), 1.);
+        let [nx, _] = stock.dimensions();
+        let cells: Vec<_> = (0..stock.cells().len())
+            .map(|k| {
+                let mut cell = stock.cells()[k];
+                // Gone where x < 20, but for one cell.
+                if k % nx < 20 && k != 15 * nx + 12 {
+                    (cell.lower_mm, cell.upper_mm) = (0., 0.);
+                }
+                cell
+            })
+            .collect();
+        let stock = Stock::from_initial_cells(stock.spec().clone(), cells).unwrap();
+        let scene = EngagementScene::new(stock.spec().clone(), vec![]).unwrap();
+        let done = |stock: &Stock, a: Point, b: Point| {
+            plan.wall_piece_is_done(&scene, stock, Stroke::line(a, b), &NeverCancelled)
+                .unwrap()
+        };
+        assert!(done(&stock, [12.1, 30.], [12.1, 34.]));
+        // The one cell stands from x=12 to 13 and y=15 to 16.
+        assert!(!done(&stock, [12.1, 16.5], [12.1, 20.]));
+        assert!(!done(&stock, [12.1, 12.5], [12.1, 18.]));
+        // The cutter reaches past x=20, where nothing was cut.
+        assert!(!done(&stock, [18.5, 30.], [18.5, 34.]));
+        let arc = |x: f64| Stroke {
+            a: [x, 30.],
+            b: [x + 2., 32.],
+            arc: Some(([x + 2., 30.], -PI / 2.)),
+        };
+        assert!(
+            plan.wall_piece_is_done(&scene, &stock, arc(12.), &NeverCancelled)
+                .unwrap()
+        );
+        assert!(
+            !plan
+                .wall_piece_is_done(&scene, &stock, arc(16.5), &NeverCancelled)
+                .unwrap()
+        );
     }
 
     #[test]

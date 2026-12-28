@@ -837,14 +837,18 @@ no full-width slotting, for hard materials and high-speed toolpaths.
 - **Large adaptive layers** use the same stock-aligned steering resolution as
   small ones. Above 64 million cells, the planner first bounds the grid to
   the operation, including arc extrema and the exterior margin. `Roughing`
-  bounds it further, to the committed stock that still stands in the region
-  when the operation starts and what the planner looks at round it. Groups of
-  leftovers farther apart than that are cut one after the other at each
-  level, nearest first, each with a grid of its own, so roughing the rest of
-  many places on a large part needs the memory of the largest of them. Stock
+  bounds it further, from 4 million cells, to the committed stock that still
+  stands in the region when the operation starts and what the planner looks at
+  round it. Groups of leftovers more than 18 cutter radii apart (the longest
+  link at depth; twice the ramp's length more with a `RampEntry`) are cut one after the other at each level, nearest first,
+  each with a grid of its own, so roughing the rest of many places on a large
+  part needs the time and memory of those places, not of the part. Stock
   counts as standing where the committed level cuts of flat cutters have not
-  been. Stock given only as heights, or cut in other ways, is known by whole
-  cells alone, and there the walls count too. The resolution stays the same.
+  been. A film at a wall no thicker than what the grid keeps the cutter off
+  it does not count, unless the pass along the wall would cut it. Stock given
+  only as heights, or cut in other ways or from another side, is known by
+  whole cells alone, and there the walls count too. The resolution stays the
+  same.
   If a bounded grid still exceeds that threshold, each front-search tile reads
   enough neighbouring cells to see the entire cutter disk and steering band.
   Uniform cleared heights share storage, and each entry-search tile tracks
@@ -1099,9 +1103,9 @@ the notch between them is sharp, reported as a `seam_closing` of half that.
     where 0.1 mm was asked, with a 6 mm cutter at 0.6 mm engagement). The wall pass runs on the wall's exact offset
     (cutter radius plus the allowance), so the walls are left with the
     allowance and the operation after roughing meets even stock. It runs
-    only along stretches where the committed cuts do not already prove the
-    cutter's path clear (to within 0.01 mm, or 64 `tolerance_mm` if that is
-    more): a wall that ends where the stock does is an open run, and a
+    only along stretches where stock cells stand over the layer and the
+    committed cuts do not already prove the cutter's path clear (to within
+    0.01 mm, or 64 `tolerance_mm` if that is more): a wall that ends where the stock does is an open run, and a
     step-up layer beside a vertical wall cuts nothing. Two runs are joined
     through the air between them when feeding across takes no longer than
     a new entry's descent at the plunge feed would

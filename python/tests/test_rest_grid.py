@@ -1,5 +1,6 @@
 """Adaptive rest roughing of a few places on a large part: a steering grid for each, over what still stands (#193)."""
 
+import hashlib
 import json
 import math
 import os
@@ -7,7 +8,8 @@ import unittest
 from unittest import mock
 
 import camlib
-from camlib.simulation import OperationUpdate, Simulation, Update
+from camlib.motion import WorkFrame
+from camlib.simulation import InitialStock, OperationUpdate, Simulation, Update
 
 PLATE = (400.0, 300.0)
 TOP, FLOOR = 8.0, 4.0
@@ -23,11 +25,11 @@ def box(x0, y0, x1, y1, z0, z1):
     return [t for a, b, c, d in quads for t in ((v[a], v[b], v[c]), (v[a], v[c], v[d]))]
 
 
-def rough(name, number, diameter, load, blocks=BLOCKS, **options):
+def rough(name, number, diameter, load, blocks=BLOCKS, plate=PLATE, **options):
     cutter = camlib.EndMill(name, diameter=diameter, flute_length=12, overall_length=60)
     radius = max(10, diameter / 2)
     tool = camlib.ToolAssembly(name, cutter, 20, 60, (camlib.HolderSection(20, 60, radius, radius),))
-    triangles = box(0, 0, *PLATE, 0, FLOOR) + [t for b in blocks for t in box(*b, 0, TOP)]
+    triangles = box(0, 0, *plate, 0, FLOOR) + [t for b in blocks for t in box(*b, 0, TOP)]
     options = {"feed_mm_min": 1000, "plunge_mm_min": 300, **options}
     return camlib.Roughing(
         name,
@@ -125,6 +127,71 @@ class RestGridTest(unittest.TestCase):
         # Only a bit of each corner confines the cutter; running through three whole ones was 56 mm.
         self.assertLess(clearing.get("confined_stroke_mm", 0), 5)
         self.assertEqual(clearing["residual_reachable_area_mm2"], 0)
+
+    def test_the_outer_walls_get_their_pass_where_the_stock_is_little_wider_than_the_part(self):
+        """The cutter's centre runs outside the stock there, where no window reached: the pass along the walls was
+        dropped without a word, and cusps of 0.8 mm stood."""
+        x1, y1 = 440.0, 350.0
+        operation = rough("large", 1, 10, 1, ((0, 0, x1, y1),), (x1, y1))
+        near = 0.0
+        with Simulation(
+            stock=camlib.StockSpec((-2, -2, 0), (x1 + 2, y1 + 2, TOP), 1),
+            tools=(operation.tool,),
+            operations=(operation,),
+            revision="little-stock",
+            initial_position_mm=(-30, -30, 60),
+        ) as sim:
+            for update in sim.run_operations():
+                if isinstance(update, OperationUpdate) and update.stage == "end":
+                    clearing = update.report["layers"][0]["clearing"]
+                elif isinstance(update, Update) and update.motion["kind"] == "cut":
+                    a, b = update.motion["curve"]["start"], update.motion["curve"]["end"]
+                    # Along the lower wall, as close as the allowance lets it.
+                    if max(a[1], b[1]) < -5 and max(a[1], b[1]) > -5.25:
+                        near += abs(b[0] - a[0])
+        self.assertEqual(clearing["wall_passes"], 1)
+        self.assertGreater(near, x1 - 10)
+        self.assertLess(clearing["residual_unresolved_area_mm2"], 1)
+
+    def test_a_part_cut_round_from_the_other_side_is_not_gone_round_again(self):
+        """The stock round the block went from below: its cells are low and no cut along this axis went there. One lump
+        stands beside the block. The pass along the walls counted the whole outline, and the grid was refused."""
+        stock = camlib.StockSpec((-4, -4, 0), (204, 156, TOP), CELL)
+        block, lump = (40.0, 40.0, 160.0, 120.0), (160.0, 72.0, 168.0, 80.0)
+        nx, ny = round(208 / CELL), round(160 / CELL)
+
+        def standing(x, y):
+            return any(x0 < x < x1 and y0 < y < y1 for x0, y0, x1, y1 in (block, lump))
+
+        bounds = tuple(
+            (TOP, TOP) if standing((i + 0.5) * CELL - 4, (j + 0.5) * CELL - 4) else (FLOOR, FLOOR)
+            for j in range(ny)
+            for i in range(nx)
+        )
+        blank = InitialStock("turned-over", "1", hashlib.sha256(b"made up").hexdigest(), bounds, WorkFrame(), 0)
+        operation = rough("small", 1, 1, 0.1, (block,), (200.0, 152.0))
+        cuts = []
+        with (
+            mock.patch.dict(os.environ, CAMLIB_MEMORY_BUDGET_BYTES=str(1 << 30)),
+            Simulation(
+                stock=stock,
+                tools=(operation.tool,),
+                operations=(operation,),
+                initial_stock=blank,
+                revision="turned-over",
+                initial_position_mm=(-30, -30, 60),
+            ) as sim,
+        ):
+            for update in sim.run_operations():
+                if isinstance(update, OperationUpdate) and update.stage == "end":
+                    clearing = update.report["layers"][0]["clearing"]
+                elif isinstance(update, Update) and update.motion["kind"] == "cut":
+                    cuts.append(update.motion["curve"])
+        self.assertEqual(clearing["residual_reachable_area_mm2"], 0)
+        self.assertTrue(cuts)
+        for curve in cuts:
+            for x, y, _ in (curve["start"], curve["end"]):
+                self.assertLess(math.hypot(x - 164, y - 76), 12)
 
 
 if __name__ == "__main__":
