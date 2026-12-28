@@ -3461,6 +3461,22 @@ impl EngagementFrontPlan {
     fn material_guard(&self) -> f64 {
         16. * self.op.tolerance_mm
     }
+    /// Whether a steering grid over the whole blank is over the size one is
+    /// kept at (`grid_for`).
+    fn blank_is_large(&self, stock: &Stock) -> bool {
+        let (c, margin) = self.lattice(stock);
+        let side =
+            |axis: usize| (self.spec.max_mm[axis] - self.spec.min_mm[axis] + 2. * margin) / c + 2.;
+        side(0) * side(1) > DENSE_CELLS as f64
+    }
+    /// The steering resolution, fine enough to resolve the target width, and
+    /// the margin the grid has round what it covers (mm).
+    fn lattice(&self, stock: &Stock) -> (f64, f64) {
+        let step = stock.cell_widths_mm();
+        let want = (self.r / 20.).min(self.width / 5.);
+        let c = step[0] / (step[0] / want).ceil();
+        (c, 3. * self.r + self.op.radial_allowance_mm + 24. * c)
+    }
     /// The box of the stock cells this level may have to cut: those that hold
     /// material for its steering grid and that its region touches. No cell is
     /// missed: a cell the region's boundary passes through counts, and any
@@ -3487,6 +3503,15 @@ impl EngagementFrontPlan {
             let from = (at(a.min(b)) - 1.).max(0.);
             let to = (at(a.max(b)) + 1.).min(n as f64 - 1.);
             (from <= to).then_some((from as usize, to as usize))
+        };
+        // Only the rows and columns the region spans.
+        let Some(own) = self.region_bounds() else {
+            return Ok(None);
+        };
+        let (Some(columns), Some(rows)) =
+            (span(own[0], own[2], 0, nx), span(own[1], own[3], 1, ny))
+        else {
+            return Ok(None);
         };
         let mut touched = vec![false; nx * ny];
         let mut crossings: Vec<Vec<f64>> = vec![vec![]; ny];
@@ -3519,13 +3544,14 @@ impl EngagementFrontPlan {
             }
         }
         let mut found: Option<[usize; 4]> = None;
-        for (j, row) in crossings.iter_mut().enumerate() {
+        let rows_of_it = crossings.iter_mut().enumerate().take(rows.1 + 1);
+        for (j, row) in rows_of_it.skip(rows.0) {
             if j.is_multiple_of(256) && cancel.is_cancelled() {
                 return Err("engagement_front planning cancelled".into());
             }
             row.sort_by(f64::total_cmp);
             let mut passed = 0;
-            for i in 0..nx {
+            for i in columns.0..=columns.1 {
                 let x = low[0] + (i as f64 + 0.5) * step[0];
                 while row.get(passed).is_some_and(|&at| at <= x) {
                     passed += 1;
@@ -3569,6 +3595,9 @@ impl EngagementFrontPlan {
                 a[3].max(b[3]),
             ]
         };
+        if !plans.iter().any(|p| p.blank_is_large(stock)) {
+            return Ok(None);
+        }
         let Some(whole) = plans
             .iter()
             .filter_map(|p| p.steered.or_else(|| p.region_bounds()))
@@ -3739,11 +3768,7 @@ impl EngagementFrontPlan {
     }
 
     fn grid_for(&mut self, stock: &Stock) -> Result<Grid, String> {
-        let step = stock.cell_widths_mm();
-        // Steering resolution: fine enough to resolve the target width.
-        let want = (self.r / 20.).min(self.width / 5.);
-        let c = step[0] / (step[0] / want).ceil();
-        let margin = 3. * self.r + self.op.radial_allowance_mm + 24. * c;
+        let (c, margin) = self.lattice(stock);
         let mut x0 = self.spec.min_mm[0] - (margin / c).ceil() * c;
         let mut y0 = self.spec.min_mm[1] - (margin / c).ceil() * c;
         let mut nx = ((self.spec.max_mm[0] + margin - x0) / c).ceil() as usize;
@@ -3756,12 +3781,14 @@ impl EngagementFrontPlan {
         // Where most of that region is cut already, only what still stands
         // needs a grid (`standing_box`).
         if cells(nx, ny) > DENSE_CELLS as u128
-            && let Some(bounds) = self
-                .standing
-                .or(self.steered)
-                .or_else(|| self.region_bounds())
+            && let Some(own) = self.steered.or_else(|| self.region_bounds())
         {
-            let what = match self.standing {
+            // (A level whose own region is smaller than the box of what
+            // stands for all of them keeps its own.)
+            let area = |b: [f64; 4]| (b[2] - b[0]) * (b[3] - b[1]);
+            let standing = self.standing.filter(|&b| area(b) < area(own));
+            let bounds = standing.unwrap_or(own);
+            let what = match standing {
                 Some(_) => "standing stock in the operation region",
                 None => "operation region",
             };
@@ -3801,6 +3828,12 @@ impl EngagementFrontPlan {
     /// Clearance a cutter centre needs on the grid: the exact certification
     /// requirement plus grid, chord and fit error.
     fn grid_clearance(&self, c: f64) -> f64 {
+        // Between two steps of a pass (`follow`) round the outside of the
+        // part the chord runs this much nearer than its ends. The shares of
+        // `c` hold it but on a grid much finer than the step, as very fine
+        // stock cells make one.
+        let step = self.step_mm(c);
+        let chord = (step * step / (8. * self.r) - c / 8.).max(0.);
         let region = self.guides.source_region();
         let uncertainty = region.definition().boundary_error_mm + self.op.tolerance_mm;
         self.r
@@ -3810,6 +3843,7 @@ impl EngagementFrontPlan {
             + 1.5 * c
             + c / 8.
             + FIT_FRACTION * c
+            + chord
     }
 
     /// Take back the allowed centres too near a corner of the region.
@@ -3834,6 +3868,11 @@ impl EngagementFrontPlan {
         cancel: &impl CancelSignal,
     ) -> Result<(), String> {
         let off = self.grid_clearance(g.c) - g.c;
+        // The last end of a facet shorter than a cell that was kept off: a
+        // corner broken into many of them turns little at each. Ends closer
+        // together than this differ by less than the clearance has to spare.
+        let mut facet: Option<Point> = None;
+        let apart = g.c / 32.;
         for (i, &(a, b)) in edges.iter().enumerate() {
             if i.is_multiple_of(256) && cancel.is_cancelled() {
                 return Err("engagement_front planning cancelled".into());
@@ -3851,7 +3890,13 @@ impl EngagementFrontPlan {
                 );
                 metallic::atan2(u[0] * v[1] - u[1] * v[0], u[0] * v[0] + u[1] * v[1]).abs()
             });
-            if turn > CORNER_TURN
+            let short = metallic::hypot(b[0] - a[0], b[1] - a[1]) < g.c
+                && turn > 0.
+                && facet.is_none_or(|p| metallic::hypot(p[0] - b[0], p[1] - b[1]) > apart);
+            if short {
+                facet = Some(b);
+            }
+            if (turn > CORNER_TURN || short)
                 && let Some((low, high)) = g.disk_box(b, off)
             {
                 for j in low[1]..=high[1] {
@@ -8318,6 +8363,11 @@ impl EngagementFrontPlan {
                     if visits.is_multiple_of(8192) && cancel.is_cancelled() {
                         return Err("engagement_front planning cancelled".into());
                     }
+                    // A grid of what stands ends in the region, where all is
+                    // cut: positions that go on past its edge have a way in.
+                    let (i, j) = (k % g.nx, k / g.nx);
+                    let edge = i.min(j).min(g.nx - 1 - i).min(g.ny - 1 - j);
+                    resolved |= edge as f64 * g.c <= fits + 2. * g.c;
                     g.for_neighbours(k, |m| {
                         if area[m] == 1 || layer.allowed[m] {
                             resolved = true;
@@ -11465,6 +11515,7 @@ mod tests {
         value["stock"]["min_mm"] = serde_json::json!([0., 0., 0.]);
         value["stock"]["max_mm"] = serde_json::json!([side, side, 10.]);
         value["stock"]["cell_size_mm"] = cell.into();
+        value["stock"]["max_cells"] = (1 << 22).into();
         if let Some(vertices) = vertices {
             value["operations"][0]["region"]["components"][0]["outer"]["vertices"] = vertices;
         }
@@ -11588,26 +11639,36 @@ mod tests {
         // fractions of a steering cell. Past half a cell both ways, the
         // nearest cell centres in the block are farthest from its corner.
         let mut lines = 0;
-        for shift in [[0., 0.], [0.3, 0.3], [0.52, 0.52], [0.6, 0.6], [0.55, 0.1]] {
-            let probe = bounded_grid_plan(25., None);
+        // The corner is sharp, or broken by many short facets; and once on
+        // stock cells so fine that a step of a pass is many cells long.
+        let shifts = [[0., 0.], [0.3, 0.3], [0.52, 0.52], [0.6, 0.6], [0.55, 0.1]];
+        let cases = [1, 24]
+            .into_iter()
+            .flat_map(|facets| shifts.map(|shift| (facets, shift, 5.)))
+            .chain([(1, [0.52, 0.52], 0.0125)]);
+        for (facets, shift, cell) in cases {
+            let probe = grid_plan(25., None, cell);
             let g = { probe.0 }.grid_for(&probe.1).unwrap();
             let at = |v: f64, f: f64, o: f64| o + (((v - o) / g.c).floor() + f) * g.c;
             let (x, y) = (at(12., shift[0], g.x0), at(12., shift[1], g.y0));
-            let vertices = serde_json::json!([
-                [0., 0., 0.],
-                [25., 0., 0.],
-                [25., y, 0.],
-                [x, y, 0.],
-                [x, 25., 0.],
-                [0., 25., 0.]
-            ]);
-            let (mut plan, stock) = bounded_grid_plan(25., Some(vertices));
+            let broken = if facets == 1 { 0. } else { 0.3 * g.c };
+            let mut vertices = vec![[0., 0., 0.], [25., 0., 0.], [25., y, 0.]];
+            for i in 0..=facets {
+                let (sin, cos) = (0.5 * PI * i as f64 / facets as f64).sin_cos();
+                if facets > 1 || i == 0 {
+                    vertices.push([x + broken * (1. - sin), y + broken * (1. - cos), 0.]);
+                }
+            }
+            vertices.extend([[x, 25., 0.], [0., 25., 0.]]);
+            let vertices = serde_json::json!(vertices);
+            let (mut plan, stock) = grid_plan(25., Some(vertices), cell);
             plan.build_layer(&stock, &NeverCancelled).unwrap();
             let layer = plan.layer.as_ref().unwrap();
             // Places in the allowed cells round the corner, each as near to
             // it as its cell reaches, and lines a few cells long between them.
             let corner = [x, y];
             let steps = 400;
+            let longest = plan.step_mm(g.c);
             let mut round = vec![];
             for i in 0..=steps {
                 let angle = PI + 0.5 * PI * i as f64 / steps as f64;
@@ -11620,14 +11681,14 @@ mod tests {
             }
             for (i, &a) in round.iter().enumerate() {
                 for &b in &round[i + 1..] {
-                    if metallic::hypot(b[0] - a[0], b[1] - a[1]) > 2. * g.c {
+                    if metallic::hypot(b[0] - a[0], b[1] - a[1]) > longest {
                         break;
                     }
                     lines += 1;
                     assert!(
                         plan.guides
                             .stroke_geometry_fits_radius(Stroke::line(a, b), plan.r),
-                        "corner {shift:?}: {a:?} to {b:?}"
+                        "corner {shift:?}, {facets} facets, cells {cell}: {a:?} to {b:?}"
                     );
                 }
             }
