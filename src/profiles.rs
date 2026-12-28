@@ -380,6 +380,14 @@ pub(crate) fn stroke_point(s: &Stroke, t: f64) -> crate::Point {
         }
     }
 }
+/// The part of a stroke between the parameters `t0` and `t1`.
+pub(crate) fn sub_stroke(s: &Stroke, t0: f64, t1: f64) -> Stroke {
+    Stroke {
+        a: stroke_point(s, t0),
+        b: stroke_point(s, t1),
+        arc: s.arc.map(|(c, sweep)| (c, sweep * (t1 - t0))),
+    }
+}
 /// The part of a stroke from t0 to t1, its height going from z0 to z1.
 pub(crate) fn sub_curve(s: &Stroke, t0: f64, t1: f64, z0: f64, z1: f64) -> crate::motion::Curve {
     use crate::motion::{Curve, Plane};

@@ -83,8 +83,9 @@ verifies the rapid like any other. The leaning and round-the-part operations
 above go in at rapid along their axis as far as the rays show clear, less this
 clearance and a stock cell; beside the tool the rays keep 0.1 mm at most. The
 path itself does not change. A plunge stays whole where the rapid would be
-shorter than the clearance. Still fed all the way: ramps and helices, which
-start at the operation's `top_z_mm`; `ThreadMilling`, `TrochoidalSlot`,
+shorter than the clearance. Still fed all the way: ramps and helices (a
+`Contour`'s ramp starts at the block's top, a `Pocket`'s ramp or helix just
+over what stands under it), with the way down to a helix; `ThreadMilling`, `TrochoidalSlot`,
 `Undercut`, hole and probing cycles; supplied toolpaths; thermal cuts and
 marks; a `Contour` with `clearance_wear_mm`; and, where a swivelled head moves
 two or three linear axes to go down, every plunge unless the `crash_model` says
@@ -639,6 +640,16 @@ will remain as such"): it refuses.
   descends straight to the start: the straight descent is through air, and
   every move below it is a ramp. The same holds on stock earlier operations
   have cut, and for a pocket whose `top_z_mm` is below the stock top.
+- Where earlier operations left less standing over part of the pass, the ramp
+  is made there, from the highest stock cell under the whole tool, and the tool
+  then goes back at depth, at the entry feed, to the start of the pass. So a
+  pocket roughed before, with a skin left on its walls and floor, is not ramped
+  into through air from its top. It is done where the ramp and the way back
+  together are shorter than the ramp above, with no more turns. Where that
+  stretch is air down to the level the tool goes straight down in it, and no
+  ramp is counted. (A pass along a wall runs in the wall's skin all the way,
+  and is ramped into as before.) A helix starts over the highest stock its
+  whole bore can meet: beside a wall that is the wall's skin.
 - **`Contour`**: each loop is cut in one continuous descent instead of a pass
   per level. The tool comes down to the stock top at the lead-in point, leads
   in there, descends around the closed loop in whole laps to the floor (as many

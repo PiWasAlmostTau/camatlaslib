@@ -1342,6 +1342,41 @@ struct StrokeBounds {
     min: Point,
     max: Point,
 }
+/// The ramp made where the stock says nothing better: the height it starts
+/// from, and the length of the path it follows.
+#[derive(Clone, Copy)]
+struct UsualRamp {
+    from: f64,
+    path_mm: f64,
+}
+/// Where a ramp has the least to cut on a stroke (`PocketPlan::ramp_stretch`).
+struct RampStretch {
+    /// The stroke up to the stretch.
+    before: Stroke,
+    /// The stretch the ramp is made on.
+    cut: Stroke,
+    /// The height the ramp starts from.
+    from: f64,
+}
+/// The slope of a ramp that goes down `drop` along `curves`, evenly.
+fn ramp_slope(curves: &[Curve], drop: f64, tolerance: f64) -> Result<f64, String> {
+    let mut travel = 0.;
+    for curve in curves {
+        travel += curve.prepare(tolerance)?.length_mm();
+    }
+    // Path length along a constant slope: horizontal = sqrt(l^2 - drop^2).
+    Ok(drop / (travel * travel - drop * drop).max(0.).sqrt())
+}
+/// A stroke as straight pieces, each within `pad` of it (an arc as chords).
+fn straight_pieces(s: &Stroke, pad: f64) -> impl Iterator<Item = (Point, Point)> + use<> {
+    let s = *s;
+    let pieces = s.arc.map_or(1, |(c, sweep)| {
+        let step = 2. * (1. - (pad / norm(s.a, c)).min(1.)).acos();
+        (sweep.abs() / step).ceil().clamp(1., 4096.) as usize
+    });
+    let at = move |i: usize| crate::profiles::stroke_point(&s, i as f64 / pieces as f64);
+    (0..pieces).map(move |i| (at(i), at(i + 1)))
+}
 impl StrokeBounds {
     fn new(s: Stroke) -> Self {
         let mut min = [s.a[0].min(s.b[0]), s.a[1].min(s.b[1])];
@@ -2865,7 +2900,20 @@ impl PocketPlan {
             let (mut entry_top, opposite) = if entry.stock_edge {
                 (self.operation.top_z_mm, false)
             } else {
-                self.cleared_entry_start(c, entry.radius, z, stock, cancel)?
+                let (mut from, mut opposite) =
+                    self.cleared_entry_start(c, entry.radius, z, stock, cancel)?;
+                // What another tool cut, or one that came from another side,
+                // shows in the stock's cells alone.
+                if let Some(stock) = stock
+                    && self.indexable_center_radius_mm.is_none()
+                {
+                    let skin = crate::entry::skin(self.operation.tolerance_mm);
+                    let cells = self.cell_sweep_height(stock, c, entry.radius).max(z + skin);
+                    if cells < from {
+                        (from, opposite) = (cells, false);
+                    }
+                }
+                (from, opposite)
             };
             if !entry.stock_edge
                 && self
@@ -3078,20 +3126,7 @@ impl PocketPlan {
                     "the cutting path there does not keep the cutter inside the region".into(),
                 ));
             }
-            let pieces = match stroke.arc {
-                None => 1,
-                Some((c, sweep)) => {
-                    let rho = norm(stroke.a, c);
-                    let step = 2. * (1. - (pad / rho).min(1.)).acos();
-                    (sweep.abs() / step).ceil().clamp(1., 4096.) as usize
-                }
-            };
-            for i in 0..pieces {
-                path.push((
-                    crate::profiles::stroke_point(&stroke, i as f64 / pieces as f64),
-                    crate::profiles::stroke_point(&stroke, (i + 1) as f64 / pieces as f64),
-                ));
-            }
+            path.extend(straight_pieces(&stroke, pad));
         }
         let mut from = self
             .cleared_path_start(&chain, z, stock, cancel)?
@@ -3123,14 +3158,7 @@ impl PocketPlan {
             (curves, Some(slope))
         } else {
             let curves = ramp.zigzag(&chain, from, z).map_err(refuse)?;
-            let travel: f64 = curves
-                .iter()
-                .map(|c| Ok(c.prepare(o.tolerance_mm)?.length_mm()))
-                .collect::<Result<Vec<f64>, String>>()?
-                .iter()
-                .sum();
-            let drop = from - z;
-            let slope = drop / (travel * travel - drop * drop).max(0.).sqrt();
+            let slope = ramp_slope(&curves, from - z, o.tolerance_mm)?;
             (curves, Some(slope))
         };
         let first = curves
@@ -3150,6 +3178,96 @@ impl PocketPlan {
         entry_line(&mut result, above, first, MoveKind::Plunge, feed);
         result.extend(curves.into_iter().map(|c| (c, MoveKind::Plunge, feed)));
         Ok((result, slope))
+    }
+    /// Where on `s` a ramp to depth `z` is made soonest, and the height it
+    /// starts from there: earlier operations may have cleared the pocket but
+    /// for a skin on its walls, or cut part of it lower. `None` where the
+    /// `usual` ramp, from the height that holds all along the path, is over
+    /// as soon, or takes fewer turns.
+    ///
+    /// The stretch is one that no whole stock cell stands over above that
+    /// height, for any section of the tool (`cell_path_height`): the way down
+    /// to it is through air. What counts is the ramp and the way back from it
+    /// to the start of `s`, both at the entry's feed.
+    fn ramp_stretch(
+        &self,
+        ramp: &RampEntry,
+        s: Stroke,
+        usual: UsualRamp,
+        z: f64,
+        stock: &Stock,
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<RampStretch>, String> {
+        let tolerance = self.operation.tolerance_mm;
+        let skin = crate::entry::skin(tolerance);
+        let length = crate::profiles::stroke_length(&s);
+        let [wx, wy] = stock.cell_widths_mm();
+        let pad = 0.005_f64.max(8. * tolerance);
+        let most = usual.from - skin;
+        let n = (length / wx.max(wy).max(self.radius / 8.)).ceil();
+        let n = n.clamp(1., 256.) as usize;
+        let at = |i: usize| i as f64 / n as f64;
+        // The stock's bound over a point, where the grid has one.
+        let ([nx, ny], min) = (stock.dimensions(), stock.spec().min_mm);
+        let over = |p: Point| {
+            let (i, j) = ((p[0] - min[0]) / wx, (p[1] - min[1]) / wy);
+            (i >= 0. && j >= 0. && i < nx as f64 && j < ny as f64)
+                .then(|| stock.cells()[j as usize * nx + i as usize].upper_mm)
+        };
+        let mut heights = Vec::with_capacity(n);
+        for i in 0..n {
+            if cancel.is_cancelled() {
+                return Err("ramp entry cancelled".into());
+            }
+            let piece = crate::profiles::sub_stroke(&s, at(i), at(i + 1));
+            // Most often whole stock stands there: one cell tells.
+            heights.push(if over(piece.a).is_some_and(|h| h >= most) {
+                f64::INFINITY
+            } else {
+                let path: Vec<_> = straight_pieces(&piece, pad).collect();
+                self.cell_path_height_over(stock, &path, pad, z)
+            });
+        }
+        let mut levels = heights.clone();
+        levels.retain(|h| *h < most);
+        levels.sort_by(f64::total_cmp);
+        levels.dedup();
+        let travel = |depth: f64| depth / metallic::tan(ramp.angle_rad);
+        let usual_legs = ramp
+            .legs(usual.path_mm, usual.from - z)
+            .map_or(usize::MAX, |(legs, _)| legs);
+        let mut least = travel(usual.from - z);
+        let mut found = None;
+        for level in levels {
+            // The longest run of pieces under this height, the first of equals.
+            let (mut best, mut start) = (0..0, 0);
+            for run in heights.split(|h| *h > level) {
+                if run.len() > best.len() {
+                    best = start..start + run.len();
+                }
+                start += run.len() + 1;
+            }
+            let cut = crate::profiles::sub_stroke(&s, at(best.start), at(best.end));
+            let depth = level - z;
+            let ramped = if depth <= skin {
+                0.
+            } else {
+                match ramp.legs(crate::profiles::stroke_length(&cut), depth) {
+                    Ok((legs, _)) if legs <= usual_legs => travel(depth),
+                    _ => continue,
+                }
+            };
+            let whole = ramped + at(best.start) * length;
+            if whole < least {
+                least = whole;
+                found = Some(RampStretch {
+                    before: crate::profiles::sub_stroke(&s, 0., at(best.start)),
+                    cut,
+                    from: level,
+                });
+            }
+        }
+        Ok(found)
     }
     fn ramp_refusal(&self, s: Stroke, z: f64, why: &str) -> String {
         format!(
@@ -3219,7 +3337,11 @@ impl PocketPlan {
     /// on), which are the cutter-centre guides this level cuts next, each
     /// proven to keep the cutter inside the original region. It starts at
     /// `ramp_top`: a pose the tool has already been in, so the straight
-    /// descent to it is through air and every move below it is a ramp.
+    /// descent to it is through air and every move below it is a ramp. Where
+    /// earlier operations left less standing over a stretch of `s`, and a ramp
+    /// there is over sooner, it is made there, from that height (`ramp_stretch`), and the tool goes back
+    /// along `s` at depth to its start. The slope is None where that stretch is
+    /// air down to the depth: there is no ramp to make.
     fn ramp_moves(
         &self,
         s: Stroke,
@@ -3228,7 +3350,7 @@ impl PocketPlan {
         z: f64,
         stock: Option<&Stock>,
         cancel: &impl CancelSignal,
-    ) -> Result<(Vec<PendingMove>, f64), String> {
+    ) -> Result<(Vec<PendingMove>, Option<f64>), String> {
         let o = &self.operation;
         let ramp = o
             .entry
@@ -3237,7 +3359,26 @@ impl PocketPlan {
             .ok_or("missing ramp entry")?;
         let feed = Some(ramp.feed_mm_min.unwrap_or(o.plunge_mm_min));
         let refuse = |why: String| self.ramp_refusal(s, z, &why);
-        let (curves, slope) = if let Some(center_radius) = self.indexable_center_radius_mm {
+        let stretch = match stock {
+            Some(stock)
+                if self.indexable_center_radius_mm.is_none()
+                    && self.guide_tube_fits(s, self.radius) =>
+            {
+                let from = self.ramp_top(pass);
+                let (_, path_mm) = self.ramp_chain(ramp, s, chain_from, from - z, cancel)?;
+                self.ramp_stretch(ramp, s, UsualRamp { from, path_mm }, z, stock, cancel)?
+            }
+            _ => None,
+        };
+        let (curves, slope) = if let Some(RampStretch { cut, from, .. }) = stretch {
+            if from - z <= crate::entry::skin(o.tolerance_mm) {
+                (vec![], None)
+            } else {
+                let curves = ramp.zigzag(&[cut], from, z).map_err(refuse)?;
+                let slope = ramp_slope(&curves, from - z, o.tolerance_mm)?;
+                (curves, Some(slope))
+            }
+        } else if let Some(center_radius) = self.indexable_center_radius_mm {
             if !self.guide_tube_fits(s, self.radius) {
                 return Err(refuse(
                     "the cutting path there does not keep the cutter inside the region".into(),
@@ -3273,6 +3414,7 @@ impl PocketPlan {
                 self.indexable_recess_radial_margin_mm,
                 o.tolerance_mm,
             )
+            .map(|(curves, slope)| (curves, Some(slope)))
             .map_err(refuse)?
         } else {
             let from = self.ramp_top(pass);
@@ -3322,18 +3464,14 @@ impl PocketPlan {
                     }
                 }
             }
-            let travel: f64 = curves
-                .iter()
-                .map(|c| Ok(c.prepare(o.tolerance_mm)?.length_mm()))
-                .collect::<Result<Vec<f64>, String>>()?
-                .iter()
-                .sum();
-            let drop = from - z;
-            // Path length along a constant slope: horizontal = sqrt(l^2 - drop^2).
-            let slope = drop / (travel * travel - drop * drop).max(0.).sqrt();
-            (curves, slope)
+            let slope = ramp_slope(&curves, from - z, o.tolerance_mm)?;
+            (curves, Some(slope))
         };
-        let first = curves[0].start();
+        // Where the ramp comes down to the depth.
+        let foot = stretch.as_ref().map_or(s.a, |stretch| stretch.cut.a);
+        let first = curves
+            .first()
+            .map_or([foot[0], foot[1], z], |curve| curve.start());
         let mut result = vec![];
         let feed_z = o.feed_z().max(self.position[2]);
         let retract_z = o.retract_z().max(feed_z);
@@ -3347,6 +3485,13 @@ impl PocketPlan {
         entry_line(&mut result, over, above, MoveKind::Rapid, None);
         entry_line(&mut result, above, first, MoveKind::Plunge, feed);
         result.extend(curves.into_iter().map(|c| (c, MoveKind::Plunge, feed)));
+        if let Some(RampStretch { before, .. }) = stretch
+            && crate::profiles::stroke_length(&before) > 0.
+        {
+            // Back to the start of the cut, through what stands there: at the
+            // entry's feed, as the rest of the way in.
+            result.push((before.reversed().curve(z), MoveKind::Link, feed));
+        }
         Ok((result, slope))
     }
     pub fn report(&self) -> &PocketReport {
@@ -4056,9 +4201,7 @@ impl PocketPlan {
                     let (moves, slope) = if self.operation.rest_tolerance_mm.is_some() {
                         self.rest_ramp_moves(s, z, stock, cancel)?
                     } else {
-                        let (moves, slope) =
-                            self.ramp_moves(s, following, self.pass, z, stock, cancel)?;
-                        (moves, Some(slope))
+                        self.ramp_moves(s, following, self.pass, z, stock, cancel)?
                     };
                     if let Some(slope) = slope {
                         self.report.ramp_entries += 1;

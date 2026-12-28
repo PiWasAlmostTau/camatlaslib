@@ -160,6 +160,22 @@ impl PocketPlan {
             .map(|&(radius, bottom)| self.part_path_top(stock, path, radius + pad) - bottom)
             .fold(f64::NEG_INFINITY, f64::max)
     }
+    /// `cell_path_height`, or `floor` where that is higher. A section that is
+    /// over the whole stock with the tip at `floor` is not looked at.
+    pub(crate) fn cell_path_height_over(
+        &self,
+        stock: &Stock,
+        path: &[(Point, Point)],
+        pad: f64,
+        floor: f64,
+    ) -> f64 {
+        let top = stock.spec().max_mm[2];
+        self.air_entry_parts
+            .iter()
+            .filter(|&&(_, bottom)| top - bottom > floor)
+            .map(|&(radius, bottom)| self.part_path_top(stock, path, radius + pad) - bottom)
+            .fold(floor, f64::max)
+    }
     /// The highest whole-cell stock upper bound a disk of `radius` (plus a
     /// guard) can meet anywhere along the straight paths `path`.
     fn part_path_top(&self, stock: &Stock, path: &[(Point, Point)], radius: f64) -> f64 {
