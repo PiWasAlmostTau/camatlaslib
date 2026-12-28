@@ -32,19 +32,20 @@ No issue or pull request is opened on the original unless the fork's owner asks.
 
 ## Our changes
 
-All on `fix/steering-grid-standing-stock`:
+The first two are on `fix/steering-grid-standing-stock`, the third on `fix/steering-windows` on top of them:
 
 | What was wrong | What changed |
 |---|---|
 | adaptive roughing of a small leftover on a large part was refused for memory, or slow | a large steering grid covers only the box of the stock that still stands |
 | "this is a planner defect" for a pass round an outside corner | the planner keeps off a corner as far as its own exact check asks |
+| the same refusal for memory where the leftovers are spread over the part | each group of leftovers is planned with a small grid of its own, and walls already cut no longer count as leftovers |
 
 ## Known and not fixed yet
 
 Worst first, as Atlas meets them:
 
-1. Rest roughing with a small cutter whose leftovers are spread over a large part still needs the large grid. One
-   uncertain cell far from the rest is enough.
+1. One connected leftover that runs all over a large part (a thick skin left on every wall, stock given only as
+   heights) still needs the large grid for a small cutter.
 2. Swarf on a single curved face, five-axis undercut finishing, and long paths of small cutters take minutes.
 3. Heights are checked against the top of the stock block, not against what still stands.
 4. `Roughing`, `Pocket` and `Contour` take no bull nose cutter, `Facing` no corner radius.
