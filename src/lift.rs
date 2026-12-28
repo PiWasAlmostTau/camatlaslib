@@ -24,7 +24,8 @@ use crate::{
     tool::ToolAssembly,
 };
 
-/// How a run's straight-up retracts of one tool are judged and split.
+/// How a run's straight-up retracts and straight descents of one tool are
+/// judged and split.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Lifts {
     tool: String,
@@ -39,6 +40,11 @@ pub(crate) struct Lifts {
     /// How far under the tool the stock has to stay for a rapid. 0: a lift
     /// moves one linear axis, so it is read back as it was planned.
     under_mm: f64,
+    /// Whether retracts are split (`rapid_retracts`).
+    up: bool,
+    /// How far over the stock a rapid descent stops
+    /// (`rapid_descent_clearance_mm`). None: descents are not split.
+    down_mm: Option<f64>,
 }
 
 impl Lifts {
@@ -56,7 +62,51 @@ impl Lifts {
             tolerance_mm,
             bounds_only: false,
             under_mm: 0.,
+            up: true,
+            down_mm: None,
         })
+    }
+    /// Which of the two the run asks for: retracts, and descents down to so
+    /// far over the stock.
+    pub(crate) fn asked(mut self, up: bool, down_mm: Option<f64>) -> Self {
+        self.up = up;
+        self.down_mm = down_mm;
+        self
+    }
+    /// The lowest tip height at `xy` that keeps every section of the tool
+    /// `over` above the whole-cell bounds of all stock under it or as near
+    /// beside it. In a height field nothing on the way down to there is
+    /// nearer.
+    fn over_stock(&self, stock: &Stock, xy: [f64; 2], over: f64) -> Option<f64> {
+        let mut lowest = f64::NEG_INFINITY;
+        for section in &self.sections {
+            let top = stock.highest_bound_within(
+                std::slice::from_ref(section),
+                xy,
+                self.reach_guard().max(over),
+            )?;
+            lowest = lowest.max(top - section.1 + over + self.under_mm);
+        }
+        Some(lowest)
+    }
+    /// Whether a straight descent that ends at `end` stops high enough over
+    /// the stock to be a rapid. (One sweep tolerance is for rounding.)
+    pub(crate) fn descends_clear(&self, stock: &Stock, end: Vec3) -> bool {
+        self.down_mm.is_some_and(|over| {
+            self.over_stock(stock, [end[0], end[1]], over)
+                .is_some_and(|z| end[2] >= z - self.tolerance_mm)
+        })
+    }
+    /// Where a straight descent from `start`, planned to end at `end_z`, may
+    /// change from rapid to feed: `rapid_descent_clearance_mm` over the stock
+    /// that stands under any part of the tool or as near beside it. None: it
+    /// stays whole. Either it ends no lower than that, and all of it is a
+    /// rapid (`descends_clear`), or the rapid would be shorter than the
+    /// clearance.
+    pub(crate) fn down_to(&self, stock: &Stock, start: Vec3, end_z: f64) -> Option<f64> {
+        let over = self.down_mm?;
+        let z = self.over_stock(stock, [start[0], start[1]], over)?;
+        (z > end_z + self.tolerance_mm && start[2] - z >= over).then_some(z)
     }
     /// For a setup on a job's shared stock (`crate::indexed`), whose whole-
     /// cell bounds are all there is to go by. The split loses nothing by it:
@@ -123,7 +173,8 @@ impl Lifts {
     /// section on the bound, where the machine check boxes it, grown by the
     /// work error, and cannot decide it.
     pub(crate) fn stop(&self, stock: &Stock, start: Vec3, end_z: f64) -> Option<f64> {
-        if end_z.partial_cmp(&start[2]) != Some(std::cmp::Ordering::Greater)
+        if !self.up
+            || end_z.partial_cmp(&start[2]) != Some(std::cmp::Ordering::Greater)
             || !(self.bounds_only || stock.departs_clear(&self.tool, start))
             || self.bounds_clear(stock, start)
         {
@@ -152,8 +203,18 @@ pub(crate) fn feed_to(lifts: Option<&Lifts>, stock: &Stock, start: Vec3, end_z: 
         .unwrap_or(end_z)
 }
 
+/// The height a planner's straight descent from `start` to `end_z` goes down
+/// to first (`Lifts::down_to`): both parts are plunges, and the run's policy
+/// makes the first a rapid. `end_z`: it stays whole.
+pub(crate) fn plunge_to(lifts: Option<&Lifts>, stock: &Stock, start: Vec3, end_z: f64) -> f64 {
+    lifts
+        .and_then(|l| l.down_to(stock, start, end_z))
+        .unwrap_or(end_z)
+}
+
 /// A planned move split as `Lifts::stop` says, when it is a straight-up
-/// retract: the fed part and the rest, both retracts.
+/// retract: the fed part and the rest, both retracts. Or as `Lifts::down_to`
+/// says, when it is a straight descent: two plunges.
 pub(crate) fn split(
     lifts: Option<&Lifts>,
     stock: &Stock,
@@ -163,10 +224,14 @@ pub(crate) fn split(
     let Curve::Line { start, end } = *curve else {
         return None;
     };
-    if kind != MoveKind::Retract || start[0] != end[0] || start[1] != end[1] {
+    if start[0] != end[0] || start[1] != end[1] {
         return None;
     }
-    let z = lifts?.stop(stock, start, end[2])?;
+    let z = match kind {
+        MoveKind::Retract => lifts?.stop(stock, start, end[2])?,
+        MoveKind::Plunge if end[2] < start[2] => lifts?.down_to(stock, start, end[2])?,
+        _ => return None,
+    };
     let middle = [start[0], start[1], z];
     Some((
         Curve::Line { start, end: middle },
@@ -186,6 +251,62 @@ pub(crate) fn straight_out(start: Vec3, end: Vec3, axis: Vec3) -> bool {
     let way: Vec3 = std::array::from_fn(|k| end[k] - start[k]);
     let out: f64 = (0..3).map(|k| way[k] * axis[k]).sum();
     out > 0. && (0..3).all(|k| (way[k] - out * axis[k]).abs() <= 1e-6)
+}
+
+/// A planned plunge straight in along the tool's own axis: a rapid as far as
+/// `clear` shows the way clear of the stock, less `over_mm` and one stock
+/// cell (as `out_along_tool` keeps), and fed from there. The deeper it goes
+/// the more of the way there is, so halving finds how far, to a quarter of a
+/// cell. It stays whole where the rapid would be shorter than what it keeps.
+pub(crate) fn in_along_tool(
+    motion: Motion,
+    cell_mm: f64,
+    over_mm: f64,
+    clear: impl Fn(&Motion) -> Result<bool, String>,
+) -> Result<Vec<Motion>, String> {
+    let Curve::Line { start, end } = motion.curve else {
+        return Ok(vec![motion]);
+    };
+    let way: Vec3 = std::array::from_fn(|k| end[k] - start[k]);
+    let length = metallic::hypot(metallic::hypot(way[0], way[1]), way[2]);
+    let first = |mm: f64| Motion {
+        kind: MoveKind::Rapid,
+        curve: Curve::Line {
+            start,
+            end: std::array::from_fn(|k| start[k] + mm / length * way[k]),
+        },
+        feed_mm_min: None,
+        ..motion.clone()
+    };
+    let keep = over_mm + cell_mm;
+    let (mut low, mut high) = (2. * keep, length);
+    if low >= high || !clear(&first(low))? {
+        return Ok(vec![motion]);
+    }
+    if clear(&first(high))? {
+        low = high;
+    }
+    while high - low > cell_mm / 4. {
+        let middle = (low + high) / 2.;
+        if clear(&first(middle))? {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    let rapid = first(low - keep);
+    let fed = Motion {
+        id: motion
+            .id
+            .checked_add(1)
+            .ok_or("motion ID budget exhausted")?,
+        curve: Curve::Line {
+            start: rapid.curve.end(),
+            end,
+        },
+        ..motion
+    };
+    Ok(vec![rapid, fed])
 }
 
 /// A planned retract straight out along the tool's own axis, whichever way
@@ -481,5 +602,45 @@ mod tests {
         assert!(straight_out([0.; 3], [6., 0., 8.], axis));
         assert!(!straight_out([6., 0., 8.], [0.; 3], axis));
         assert!(!straight_out([0.; 3], [6., 0.001, 8.], axis));
+    }
+
+    /// Down onto the uncut block the tool goes at rapid to the clearance over
+    /// its top; into the slot, whose walls stand against it, no further. A
+    /// cutter with room in the slot stops over the floor, unless the walls
+    /// are nearer beside it than the clearance.
+    #[test]
+    fn a_descent_is_fast_down_to_the_clearance_over_the_stock_that_stands() {
+        let lifts = Lifts::new(&tool(), 1e-5).unwrap().asked(false, Some(1.));
+        let mut thin: ToolAssembly = tool();
+        thin.cutter.diameter_mm = 4.;
+        thin.cutter.shank_diameter_mm = 4.;
+        let thin = Lifts::new(&thin, 1e-5).unwrap();
+        let narrow = thin.clone().asked(false, Some(1.));
+        let stock = slotted();
+        let near = |z: Option<f64>, to: f64| assert!((z.unwrap() - to).abs() < 1e-3, "{z:?}");
+        near(lifts.down_to(&stock, [80., 30., 10.], -3.), 1.);
+        near(lifts.down_to(&stock, [35., 30., 10.], -5.), 1.);
+        near(narrow.down_to(&stock, [35., 30., 10.], -5.), -4.);
+        // 1 mm off the wall is nearer than the clearance and a cell.
+        near(narrow.down_to(&stock, [35., 33., 10.], -5.), 1.);
+        // The policy takes the same height for a rapid, and none below it.
+        assert!(lifts.descends_clear(&stock, [35., 30., 1.]));
+        assert!(!lifts.descends_clear(&stock, [35., 30., 0.9]));
+        // Beside the block, with none of it near, all of it is a rapid.
+        assert_eq!(lifts.down_to(&stock, [200., 30., 10.], -5.), None);
+        assert!(lifts.descends_clear(&stock, [200., 30., -5.]));
+        // Whole where it gains less than the clearance, or where the run asks
+        // for none.
+        assert_eq!(lifts.down_to(&stock, [80., 30., 1.5], -3.), None);
+        assert_eq!(thin.down_to(&stock, [35., 30., 10.], -5.), None);
+        let planned = Curve::Line {
+            start: [80., 30., 10.],
+            end: [80., 30., -3.],
+        };
+        let (rapid, fed) = split(Some(&lifts), &stock, MoveKind::Plunge, &planned).unwrap();
+        assert_eq!(rapid.end(), fed.start());
+        assert_eq!((rapid.start(), fed.end()), (planned.start(), planned.end()));
+        // Retracts were not asked for here.
+        assert_eq!(lifts.stop(&stock, [50., 30., -5.], 10.), None);
     }
 }

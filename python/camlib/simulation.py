@@ -1291,6 +1291,7 @@ class StockState:
                 "geometry",
                 "tool_change",
                 "rapid_retracts",
+                "rapid_descent_clearance_mm",
                 "initial_stock",
                 "end_position",
             }
@@ -2055,6 +2056,7 @@ def simulation_manifest(
     stream_version=1,
     tool_change=None,
     rapid_retracts=True,
+    rapid_descent_clearance_mm=None,
     turning=None,
     initial_stock=None,
     end_position=None,
@@ -2102,6 +2104,10 @@ def simulation_manifest(
         manifest["turning"] = turning
     elif rapid_retracts:
         manifest["rapid_retracts"] = True
+    if rapid_descent_clearance_mm is not None:
+        if turning is not None:
+            raise ValueError("rapid_descent_clearance_mm is for milling runs, not for a lathe's")
+        manifest["rapid_descent_clearance_mm"] = float(rapid_descent_clearance_mm)
     from ._geometry import share_geometry
 
     manifest = share_geometry(manifest)
@@ -2131,6 +2137,7 @@ class Simulation:
         regeneration=None,
         tool_change=None,
         rapid_retracts=True,
+        rapid_descent_clearance_mm=None,
         turning=None,
         initial_stock=None,
         end_position=None,
@@ -2149,6 +2156,7 @@ class Simulation:
             stream_version=stream_version,
             tool_change=tool_change,
             rapid_retracts=rapid_retracts,
+            rapid_descent_clearance_mm=rapid_descent_clearance_mm,
             turning=turning,
             initial_stock=initial_stock,
             end_position=end_position,

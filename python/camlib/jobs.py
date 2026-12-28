@@ -237,6 +237,10 @@ class Setup:
     # its DexelStockSpec stock show the way clear. False keeps every retract at
     # feed.
     rapid_retracts: bool = True
+    # Come straight down at rapid to this far over the stock that still stands
+    # under the tool, and feed from there (mm). None: a plunge feeds the whole
+    # way from the operation's feed_z_mm, as planned.
+    rapid_descent_clearance_mm: float | None = None
     # A lathe setup: its turning definition (camlib.turning.TurningSetup:
     # the part's profile and bore, the chuck, clearance and tolerance). Its
     # stock is a TurnStockSpec, its tools TurnToolSetting and its operations
@@ -748,6 +752,7 @@ class CompiledSetup:
                 verification=config['verification'],
                 tool_change=config.get('tool_change'),
                 rapid_retracts=config.get('rapid_retracts', True),
+                rapid_descent_clearance_mm=config.get('rapid_descent_clearance_mm'),
                 turning=config.get('turning'),
                 initial_stock=config.get('initial_stock'),
                 end_position=config.get('end_position'),
@@ -1149,6 +1154,8 @@ class Job:
                 if external is not None:
                     provenance[-1]['external'] = external
             if lathe:
+                if setup.rapid_descent_clearance_mm is not None:
+                    raise ValueError("rapid_descent_clearance_mm is for milling setups, not for a lathe's")
                 from .turning import proxy_tools
 
                 turning = setup.turning.to_dict(tools, definitions, setup.tool_change)
@@ -1176,6 +1183,8 @@ class Job:
                     config['end_position'] = setup.end_position.to_dict()
                 # Always explicit: the engine default is on.
                 config['rapid_retracts'] = setup.rapid_retracts
+                if setup.rapid_descent_clearance_mm is not None:
+                    config['rapid_descent_clearance_mm'] = setup.rapid_descent_clearance_mm
                 if shared is not None:
                     config['indexed'] = self._indexed(setups, shared, len(compiled))
                 if self.part is not None:

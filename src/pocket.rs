@@ -88,6 +88,31 @@ impl<G> Operation<G> {
                 | Self::SuppliedToolpath(_)
         )
     }
+    /// Milling operations whose straight plunge only brings the tool down to
+    /// the work: with `rapid_descent_clearance_mm` it goes at rapid to that
+    /// far over the stock. The others' keep their feed. A burning or marking
+    /// head comes down with its beam on; hole, thread, slot and undercut
+    /// cycles state how they enter; supplied and probing moves are the
+    /// caller's; and a contour with `clearance_wear_mm` comes down with the
+    /// cutter off its line by up to the register. A leaning tool's plunge is
+    /// `StreamProducer::leave_along_tool`'s.
+    pub(crate) fn comes_down_to_stock(&self) -> bool {
+        match self {
+            Self::Contour(op) => op.clearance_wear_mm.is_none(),
+            Self::Roughing(_)
+            | Self::Pocket(_)
+            | Self::AdaptivePocket(_)
+            | Self::Facing(_)
+            | Self::Chamfer(_)
+            | Self::Deburr(_)
+            | Self::Parallel(_)
+            | Self::Waterline(_)
+            | Self::Trace(_)
+            | Self::Flat(_)
+            | Self::VCarve(_) => true,
+            _ => false,
+        }
+    }
     pub(crate) fn map_geometry<H, E>(
         self,
         f: &mut impl FnMut(G) -> Result<H, E>,
@@ -4034,12 +4059,15 @@ impl PocketPlan {
         };
         // A straight-up retract feeds only through the stock beside the
         // tool; the rest follows as its own retract (#441).
+        // Or a descent goes down to the stock first (`Lifts::down_to`).
+        let mut goes_on = false;
         if let Some(stock) = stock
             && let Some((fed, rest)) =
                 crate::lift::split(self.lift_split.as_ref(), stock, kind, &curve)
         {
             self.pending.push_front((rest, kind, entry_feed));
             curve = fed;
+            goes_on = true;
         }
         let path = curve.prepare(self.operation.tolerance_mm)?;
         let mut motion = Motion {
@@ -4143,7 +4171,10 @@ impl PocketPlan {
                 }
                 self.entry_helix_end = Some(*end);
                 self.report.entry_turns += (sweep_rad.abs() / TAU).round() as usize;
-            } else if kind == MoveKind::Plunge && motion.curve.end()[2] < self.operation.top_z_mm {
+            } else if kind == MoveKind::Plunge
+                && !goes_on
+                && motion.curve.end()[2] < self.operation.top_z_mm
+            {
                 self.report.stock_edge_entries += 1;
             } else if kind == MoveKind::Link && motion.curve.start()[2] > motion.curve.end()[2] {
                 self.report.cleared_entry_descents += 1;

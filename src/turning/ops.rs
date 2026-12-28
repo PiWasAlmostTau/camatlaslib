@@ -8434,6 +8434,7 @@ mod tests {
             verification: None,
             tool_change: None,
             rapid_retracts: false,
+            rapid_descent_clearance_mm: None,
             turning: Some(setup),
             end_position: None,
             indexed: None,

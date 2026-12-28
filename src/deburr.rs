@@ -2070,6 +2070,17 @@ impl DeburrPlan {
                             ));
                         }
                     }
+                    // The first of it down to the stock, where the run asks for
+                    // that (`crate::lift::Lifts::down_to`).
+                    if start[..2] == p[..2] && start[2] < p[2] {
+                        let z =
+                            crate::lift::plunge_to(self.lift_split.as_ref(), stock, p, start[2]);
+                        if z > start[2] {
+                            let motion =
+                                self.emit(line([p[0], p[1], z]), MoveKind::Plunge, stock)?;
+                            return Ok(Some(motion));
+                        }
+                    }
                     self.curve = 0;
                     (line(start), MoveKind::Plunge, 4)
                 }

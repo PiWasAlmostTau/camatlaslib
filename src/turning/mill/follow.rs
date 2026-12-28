@@ -125,6 +125,7 @@ impl MillTurnJob {
             verification: None,
             tool_change: None,
             rapid_retracts: false,
+            rapid_descent_clearance_mm: None,
             turning: None,
             end_position: None,
             indexed: Some(crate::indexed::IndexedSetup {

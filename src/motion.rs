@@ -673,12 +673,12 @@ pub struct Motion {
 
 impl Motion {
     /// Whether this committed motion is `planned` as the stream committed it:
-    /// the same motion, or a planned straight-up retract the stream's retract
-    /// policy turned into a rapid (same id, operation, tool and path, so the
+    /// the same motion, or a planned retract or plunge the stream's policy
+    /// turned into a rapid (same id, operation, tool and path, so the
     /// same swept volume).
     pub fn commits(&self, planned: &Motion) -> bool {
         self == planned
-            || (planned.kind == MoveKind::Retract
+            || (matches!(planned.kind, MoveKind::Retract | MoveKind::Plunge)
                 && self.kind == MoveKind::Rapid
                 && self.feed_mm_min.is_none()
                 && self.id == planned.id

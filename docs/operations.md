@@ -72,6 +72,28 @@ its own rate. On rotary tables the tool leaves by one axis. The way down to the
 work is a rapid only to the feed height, as above; `RotaryRoughing` and the
 five-axis passes come nearer where the stock lets them.
 
+`feed_z_mm` has to stand over the top of the whole block, so where an earlier
+operation has cleared the stock, or the block stands taller elsewhere, a plunge
+feeds down through air. `Setup(rapid_descent_clearance_mm=1)` measures from the
+stock that still stands instead: a straight plunge is a rapid down to 1 mm over
+the highest stock under any part of the tool (holder included) or within 1 mm
+beside it, and feeds from there; an entry outside the block with no stock that
+near is a rapid down to 1 mm over the block's bottom. The stock-contact check
+verifies the rapid like any other. The leaning and round-the-part operations
+above go in at rapid along their axis as far as the rays show clear, less this
+clearance and a stock cell; beside the tool the rays keep 0.1 mm at most. The
+path itself does not change. A plunge stays whole where the rapid would be
+shorter than the clearance. Still fed all the way: ramps and helices, which
+start at the operation's `top_z_mm`; `ThreadMilling`, `TrochoidalSlot`,
+`Undercut`, hole and probing cycles; supplied toolpaths; thermal cuts and
+marks; a `Contour` with `clearance_wear_mm`; and, where a swivelled head moves
+two or three linear axes to go down, every plunge unless the `crash_model` says
+`rapid_mode="linear"`. Lathe setups refuse the setting, and without it, the
+default, every plunge feeds. `Roughing` and `AdaptivePocket` have an option of
+the same name for the levels their own cuts emptied, and both apply. With
+`feed_z_mm` equal to `retract_z_mm`, every plunge starts from the travel
+height.
+
 ## Machining limits: avoid areas and containment
 
 Any operation can be limited to where it may cut:

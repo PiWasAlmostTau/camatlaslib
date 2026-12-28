@@ -2739,6 +2739,8 @@ enum Phase {
     Lift,
     Approach,
     Descend,
+    /// The rest of a descent whose first part went down to the stock.
+    Down,
     Enter,
     Turn,
     Lead,
@@ -2782,6 +2784,8 @@ pub struct FlatPlan {
     report: FlatReport,
     /// How the run splits the straight-up lift after each run (#441).
     lift_split: Option<crate::lift::Lifts>,
+    /// The end of a descent under way (`Phase::Down`) and what follows it.
+    descent: Option<([f64; 3], Phase)>,
     /// Levels deeper below the stock top than the flutes (#727): what each
     /// feed move really cuts is checked against the committed stock, before
     /// it is handed out.
@@ -3334,6 +3338,7 @@ impl FlatPlan {
             drained: false,
             report,
             lift_split: None,
+            descent: None,
             move_depth,
         })
     }
@@ -4419,6 +4424,10 @@ impl FlatPlan {
                         None => planned,
                     }
                 }
+                Phase::Down => {
+                    let (end, next) = self.descent.take().expect("descent under way");
+                    (end, MoveKind::Plunge, next, None)
+                }
                 Phase::Turn => {
                     let curve = self.turn.pop_front().expect("turn move");
                     let next = if self.turn.is_empty() {
@@ -4553,6 +4562,17 @@ impl FlatPlan {
                 if top < end[2] {
                     end[2] = top;
                     next = Phase::Leave;
+                }
+            }
+            // And a straight descent goes down to the stock first, where the run
+            // asks for that (`crate::lift::Lifts::down_to`).
+            if kind == MoveKind::Plunge && carried.is_none() && end[..2] == p[..2] && end[2] < p[2]
+            {
+                let z = crate::lift::plunge_to(self.lift_split.as_ref(), stock, p, end[2]);
+                if z > end[2] {
+                    self.descent = Some((end, next));
+                    end[2] = z;
+                    next = Phase::Down;
                 }
             }
             self.phase = next;

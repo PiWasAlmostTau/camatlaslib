@@ -29,6 +29,8 @@ struct Wire<G> {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     rapid_retracts: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    rapid_descent_clearance_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     turning: Option<TurnSetup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     end_position: Option<GaugePose>,
@@ -70,6 +72,7 @@ impl StreamManifest {
             verification: self.verification.map(|v| v.map_geometry(f)).transpose()?,
             tool_change: self.tool_change,
             rapid_retracts: self.rapid_retracts,
+            rapid_descent_clearance_mm: self.rapid_descent_clearance_mm,
             turning: self.turning,
             end_position: self.end_position,
             indexed: self.indexed,
@@ -155,6 +158,7 @@ impl<'de> Deserialize<'de> for StreamManifest {
             verification,
             tool_change: wire.tool_change,
             rapid_retracts: wire.rapid_retracts,
+            rapid_descent_clearance_mm: wire.rapid_descent_clearance_mm,
             turning: wire.turning,
             end_position: wire.end_position,
             indexed: wire.indexed,

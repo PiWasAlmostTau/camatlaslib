@@ -8,6 +8,7 @@ fn manifest() -> StreamManifest {
         tool_change: None,
         initial_stock: None,
         rapid_retracts: false,
+        rapid_descent_clearance_mm: None,
         turning: None,
         end_position: None,
         indexed: None,

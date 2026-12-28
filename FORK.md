@@ -32,13 +32,15 @@ No issue or pull request is opened on the original unless the fork's owner asks.
 
 ## Our changes
 
-The first two are on `fix/steering-grid-standing-stock`, the third on `fix/steering-windows` on top of them:
+The first two are on `fix/steering-grid-standing-stock`, the third on `fix/steering-windows` on top of them, the
+fourth on `fix/rapid-descents`:
 
 | What was wrong | What changed |
 |---|---|
 | adaptive roughing of a small leftover on a large part was refused for memory, or slow | a large steering grid covers only the box of the stock that still stands |
 | "this is a planner defect" for a pass round an outside corner | the planner keeps off a corner as far as its own exact check asks |
 | the same refusal for memory where the leftovers are spread over the part | each group of leftovers is planned with a small grid of its own, and walls already cut no longer count as leftovers |
+| a plunge is fed from a height over the whole block, through air where the stock is gone | `Setup(rapid_descent_clearance_mm=...)`, off by default: a rapid to that far over the stock that still stands |
 
 ## Known and not fixed yet
 
@@ -47,7 +49,8 @@ Worst first, as Atlas meets them:
 1. One connected leftover that runs all over a large part (a thick skin left on every wall, stock given only as
    heights) still needs the large grid for a small cutter.
 2. Swarf on a single curved face, five-axis undercut finishing, and long paths of small cutters take minutes.
-3. Heights are checked against the top of the stock block, not against what still stands.
+3. Ramps and helices start at the operation's `top_z_mm`, through air where the stock there is already gone, and travel
+   between passes stays over the whole block.
 4. `Roughing`, `Pocket` and `Contour` take no bull nose cutter, `Facing` no corner radius.
 5. `Waterline` with `slope_from_deg` leaves gaps along a vertical wall; two refusals on other shapes.
 6. `Scallop` can take minutes. A panic was seen once and has not been reproduced.

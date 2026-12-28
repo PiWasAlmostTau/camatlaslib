@@ -252,6 +252,10 @@ pub struct StreamManifest {
     pub tool_change: Option<ToolChangePose>,
     /// Operation runs: leave cuts straight up at rapid instead of at feed.
     pub rapid_retracts: bool,
+    /// Operation runs: straight descents go at rapid to so far over the stock
+    /// that stands under the tool, and feed from there (`crate::lift`). None:
+    /// they feed from the operation's feed height, as planned.
+    pub rapid_descent_clearance_mm: Option<f64>,
     /// A lathe run's turning setup (with turning stock); None otherwise.
     pub turning: Option<TurnSetup>,
     /// Where a milling operation run ends (#378): after the last operation
@@ -392,6 +396,54 @@ impl StreamManifest {
         }
         motion
     }
+    /// Whether this run turns straight descents of `op` into rapids over the
+    /// stock: it asks for them, the operation has them
+    /// (`Operation::comes_down_to_stock`), and the machine runs them in a
+    /// straight line. Unlike a lift, which starts over all stock within reach
+    /// of the tool, a descent goes in between walls, and a tool that leans
+    /// from the linear axes would leave its line if each ran at its own rate.
+    fn descends(&self, op: &Operation) -> bool {
+        self.rapid_descent_clearance_mm.is_some()
+            && op.comes_down_to_stock()
+            && (self.indexed.as_ref()).is_none_or(|s| !s.leans() || s.runs_straight([0., 0., 1.]))
+    }
+    /// The moves of `op` as the run makes them: retracts by `retract_policy`,
+    /// and, with `rapid_descent_clearance_mm`, a straight plunge that ends
+    /// that far over all stock within reach of the tool as a rapid too. The
+    /// planners split theirs there (`crate::lift::Lifts::down_to`).
+    pub(crate) fn rapid_policy(
+        &self,
+        op: &Operation,
+        motion: Motion,
+        stock: &crate::stock::Stock,
+    ) -> Motion {
+        let mut motion = self.retract_policy(motion, stock, op.declares_retract_feed());
+        if self.descends(op)
+            && motion.kind == MoveKind::Plunge
+            && motion.axis.is_fixed()
+            && let Curve::Line { start, end } = motion.curve
+            && start[0] == end[0]
+            && start[1] == end[1]
+            && end[2] < start[2]
+            && self
+                .tool_lifts(&motion.tool)
+                .is_some_and(|l| l.descends_clear(stock, end))
+        {
+            motion.kind = MoveKind::Rapid;
+            motion.feed_mm_min = None;
+        }
+        motion
+    }
+    /// How a tool that stands along the program's +Z, or leans from the
+    /// machine's axes, leaves and comes down in this run.
+    fn tool_lifts(&self, tool: &str) -> Option<crate::lift::Lifts> {
+        self.tools
+            .iter()
+            .find(|t| t.id == tool)
+            .and_then(|t| crate::lift::Lifts::new(t, self.sweep.tolerance_mm))
+            .map(|l| if self.leans() { l.leaning() } else { l })
+            .map(|l| l.asked(self.rapid_retracts, self.rapid_descent_clearance_mm))
+    }
     /// Whether the stock's whole-cell bounds alone show a straight-up lift
     /// of `tool` from `start` clear (#430): no cell within reach of a tool
     /// section stands above that section's lowest point. "Within reach" is
@@ -417,30 +469,26 @@ impl StreamManifest {
     fn retract_bounds_clear(&self, tool: &str, start: Vec3, stock: &crate::stock::Stock) -> bool {
         // An undeclared tool or one that does not prepare has no sections to
         // prove anything with: the retract stays at feed.
-        self.tools
-            .iter()
-            .find(|t| t.id == tool)
-            .and_then(|t| crate::lift::Lifts::new(t, self.sweep.tolerance_mm))
-            .map(|l| if self.leans() { l.leaning() } else { l })
+        self.tool_lifts(tool)
             .is_some_and(|l| l.bounds_clear(stock, start))
     }
     /// How operation `op`'s planner splits its straight-up retracts (#441),
-    /// by the same rule `retract_policy` judges them with. None when this
-    /// run turns no retract of it into a rapid: `rapid_retracts` is off, the
+    /// and its descents, by the same rule `retract_policy` judges them with.
+    /// None when this run turns neither into a rapid: both are off, the
     /// operation declares its retract feed, or its tool does not prepare.
     pub(crate) fn lifts(&self, op: &crate::pocket::Operation) -> Option<crate::lift::Lifts> {
-        if !self.rapid_retracts || op.declares_retract_feed() {
+        let up = self.rapid_retracts && !op.declares_retract_feed();
+        let down_mm = self
+            .rapid_descent_clearance_mm
+            .filter(|_| self.descends(op));
+        if !up && down_mm.is_none() {
             return None;
         }
-        self.tools
-            .iter()
-            .find(|t| t.id == op.tool())
-            .and_then(|t| crate::lift::Lifts::new(t, self.sweep.tolerance_mm))
-            .map(|l| match &self.indexed {
-                Some(setup) if setup.leans() => l.by_bounds_only().leaning(),
-                Some(_) => l.by_bounds_only(),
-                None => l,
-            })
+        let lifts = self.tool_lifts(op.tool())?.asked(up, down_mm);
+        Some(match &self.indexed {
+            Some(_) => lifts.by_bounds_only(),
+            None => lifts,
+        })
     }
     fn leans(&self) -> bool {
         self.indexed.as_ref().is_some_and(|setup| setup.leans())
@@ -603,6 +651,16 @@ impl StreamManifest {
             );
         }
         self.validate_starting_stock()?;
+        if let Some(over) = self.rapid_descent_clearance_mm
+            && !(0.01..=1000.).contains(&over)
+        {
+            return Err(format!(
+                "rapid_descent_clearance_mm {over} must be within 0.01..1000"
+            ));
+        }
+        if self.rapid_descent_clearance_mm.is_some() && self.turning.is_some() {
+            return Err("rapid_descent_clearance_mm is for milling runs, not for a lathe's".into());
+        }
         match &self.stock {
             RunStockSpec::Height(_) | RunStockSpec::Mesh(_) => {
                 if self.turning.is_some() {
@@ -1996,6 +2054,11 @@ impl StreamProducer {
     ///   not say, and more than one of them moves: no line describes the way
     ///   then (`IndexedSetup::runs_straight`).
     ///
+    /// With `rapid_descent_clearance_mm`, a plunge straight in along the tool
+    /// is a rapid as far as the rays show clear, less that clearance, and fed
+    /// from there (`crate::lift::in_along_tool`), under the same conditions.
+    /// Beside the tool the rays keep `BESIDE_MM` at most.
+    ///
     /// Two moves take one id more than the plan gave
     /// (`OperationPlan::retract_split`).
     pub(crate) fn leave_along_tool(
@@ -2023,12 +2086,22 @@ impl StreamProducer {
             AxisLaw::TipLine { .. } | AxisLaw::Joints { .. } => false,
         };
         let setup = manifest.indexed.as_ref();
+        let down_mm = match motion.kind {
+            MoveKind::Retract if manifest.rapid_retracts => None,
+            MoveKind::Plunge if manifest.rapid_descent_clearance_mm.is_some() => {
+                manifest.rapid_descent_clearance_mm
+            }
+            _ => return Ok(vec![motion]),
+        };
+        // The widest margin the rays may be asked with (`SweepOptions`).
+        const BESIDE_MM: f64 = 0.1;
         let options = SweepOptions {
             tolerance_mm: manifest
                 .sweep
                 .tolerance_mm
                 .max(crate::lift::READ_BACK_MM)
-                .max(into_mm),
+                .max(into_mm)
+                .max(down_mm.map_or(0., |over| over.min(BESIDE_MM))),
             ..manifest.sweep
         };
         let RunStock::Dexel(stock) = &self.state.stock else {
@@ -2037,21 +2110,22 @@ impl StreamProducer {
         let (start, end) = (motion.curve.start(), motion.curve.end());
         // A wall tolerance beyond what the rays may be asked with proves
         // nothing here.
-        if !manifest.rapid_retracts
-            || motion.kind != MoveKind::Retract
-            || !standing
-            || options.validate().is_err()
-        {
+        if !standing || options.validate().is_err() {
             return Ok(vec![motion]);
         }
         let [axis, _] = crate::indexed::axis_ends(setup, &motion)?;
-        if !crate::lift::straight_out(start, end, axis)
+        // The way in is the way out backwards.
+        let (inner, outer) = match down_mm {
+            Some(_) => (end, start),
+            None => (start, end),
+        };
+        if !crate::lift::straight_out(inner, outer, axis)
             || setup.is_some_and(|s| !s.runs_straight(axis))
         {
             return Ok(vec![motion]);
         }
         let tool = self.tools.get(&motion.tool).ok_or("stream tool missing")?;
-        crate::lift::out_along_tool(motion, stock.spec().cell_size_mm, |m| {
+        let clear = |m: &Motion| {
             let pose = crate::indexed::stock_pose(
                 setup,
                 tool.definition(),
@@ -2062,7 +2136,12 @@ impl StreamProducer {
                 Err(e) if cancel.is_cancelled() => Err(e),
                 shown => Ok(shown.unwrap_or(false)),
             }
-        })
+        };
+        let cell = stock.spec().cell_size_mm;
+        match down_mm {
+            Some(over) => crate::lift::in_along_tool(motion, cell, over, clear),
+            None => crate::lift::out_along_tool(motion, cell, clear),
+        }
     }
     /// The moves that turn the machine to the job's next setup, each proven
     /// clear (`IndexedSetup::index_steps`), with consecutive ids; none when
@@ -5398,6 +5477,34 @@ mod tests {
         let level = 7. * tan + 0.5;
         let from = out(&moves[1]);
         assert!((level - 1e-6..level + 0.9).contains(&from), "{moves:?}");
+        // Back in at the slot's end, from outside: a rapid down to 1 mm and a
+        // cell over where the walls would first be near, and fed from there.
+        // The 4 mm pin has room all the way, and stops as far over its end.
+        p.state.manifest.rapid_descent_clearance_mm = Some(1.);
+        let place_out = |m: &Motion| m.curve.end()[1] / sin;
+        p.push_motion(planned.clone(), DEFAULT_FRAME_LIMIT, &never)
+            .unwrap();
+        let down = made(&p, "tee", MoveKind::Plunge, place(9., -8.));
+        let moves = p.leave_along_tool(&op, down.clone(), &never).unwrap();
+        let [rapid, fed] = &moves[..] else {
+            panic!("{moves:?}");
+        };
+        assert_eq!((rapid.kind, fed.kind), (MoveKind::Rapid, MoveKind::Plunge));
+        assert_eq!((rapid.id, fed.id), (down.id, down.id + 1));
+        assert_eq!(rapid.curve.end(), fed.curve.start());
+        assert_eq!(fed.curve.end(), down.curve.end());
+        assert_eq!((rapid.feed_mm_min, fed.feed_mm_min), (None, Some(500.)));
+        let level = 7. * tan + 1.5;
+        let to = place_out(rapid);
+        assert!((level - 1e-6..level + 0.9).contains(&to), "{moves:?}");
+        let down = made(&p, "pin", MoveKind::Plunge, place(9., -6.));
+        let moves = p.leave_along_tool(&op, down.clone(), &never).unwrap();
+        assert_eq!(moves.len(), 2, "{moves:?}");
+        assert!((place_out(&moves[0]) + 4.5).abs() < 1e-9, "{moves:?}");
+        // Without the option it feeds all the way.
+        p.state.manifest.rapid_descent_clearance_mm = None;
+        let moves = p.leave_along_tool(&op, down.clone(), &never).unwrap();
+        assert_eq!(moves, [down]);
         // Not asked for, the retract is fed as planned.
         p.state.manifest.rapid_retracts = false;
         let moves = p.leave_along_tool(&op, planned.clone(), &never).unwrap();

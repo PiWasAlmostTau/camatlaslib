@@ -1056,8 +1056,25 @@ impl FacingPlan {
                     m
                 }
                 Phase::Entry => {
-                    let m = self.emit(self.row_point(self.row, z, false), MoveKind::Plunge)?;
-                    self.phase = Phase::Cut;
+                    // The first of it down to the stock, where the run asks for
+                    // that (`crate::lift::Lifts::down_to`).
+                    let mut to = self.row_point(self.row, z, false);
+                    let down = match stock {
+                        Some(stock) if to[..2] == self.position[..2] && z < self.position[2] => {
+                            crate::lift::plunge_to(
+                                self.lift_split.as_ref(),
+                                stock,
+                                self.position,
+                                z,
+                            )
+                        }
+                        _ => z,
+                    };
+                    to[2] = down;
+                    let m = self.emit(to, MoveKind::Plunge)?;
+                    if down == z {
+                        self.phase = Phase::Cut;
+                    }
                     m
                 }
                 Phase::Cut => {

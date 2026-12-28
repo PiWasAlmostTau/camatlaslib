@@ -258,6 +258,7 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
             .map(|checks| checks.of_posted(&manifest.operations)),
         tool_change: replay_tool_change(&machine, &header)?,
         rapid_retracts: true,
+        rapid_descent_clearance_mm: None,
         turning: None,
         end_position: None,
         // The same setup on the same stock; the moves that turn the machine

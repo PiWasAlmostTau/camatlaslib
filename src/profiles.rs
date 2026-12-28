@@ -1350,14 +1350,37 @@ impl ProfileMotion {
                     MoveKind::Rapid,
                     Phase::Entry,
                 ),
-                Phase::Entry => (
-                    Curve::Line {
-                        start: self.position,
-                        end: self.entry_point(entry_z, s.lead_in),
-                    },
-                    MoveKind::Plunge,
-                    Phase::LeadIn,
-                ),
+                Phase::Entry => {
+                    // The first of it down to the stock, where the run asks
+                    // for that (`crate::lift::Lifts::down_to`). Not where the
+                    // tool body's clearance is proven for the whole way.
+                    let mut end = self.entry_point(entry_z, s.lead_in);
+                    let straight = end[..2] == self.position[..2] && end[2] < self.position[2];
+                    let z = if straight && self.clearance_wear.is_none() {
+                        crate::lift::plunge_to(
+                            self.lift_split.as_ref(),
+                            stock,
+                            self.position,
+                            end[2],
+                        )
+                    } else {
+                        end[2]
+                    };
+                    let next = if z > end[2] {
+                        Phase::Entry
+                    } else {
+                        Phase::LeadIn
+                    };
+                    end[2] = z;
+                    (
+                        Curve::Line {
+                            start: self.position,
+                            end,
+                        },
+                        MoveKind::Plunge,
+                        next,
+                    )
+                }
                 Phase::LeadIn
                     if self.arc_leads[0].is_some()
                         && self
@@ -1660,7 +1683,7 @@ impl ProfileMotion {
                     });
                 }
             }
-            if ((phase == Phase::Entry && self.clearance_wear.is_none())
+            if ((phase == Phase::Entry && next != phase && self.clearance_wear.is_none())
                 || (phase == Phase::Approach && self.clearance_wear.is_some()))
                 && let Some(side) = self.sides.get(self.ring)
             {

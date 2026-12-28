@@ -3719,6 +3719,19 @@ impl ParallelPlan {
                 }
                 Phase::Entry => {
                     let xy = [self.air_start[0], self.air_start[1]];
+                    // The first of it down to the stock, where the run asks for
+                    // that (`crate::lift::Lifts::down_to`).
+                    let (p, to) = (self.position, self.entry_target.min(self.position[2]));
+                    if xy == p[..2] {
+                        let z = crate::lift::plunge_to(self.lift_split.as_ref(), stock, p, to);
+                        if z > to {
+                            let first = self.emit([xy[0], xy[1], z], MoveKind::Plunge)?;
+                            if first.is_some() {
+                                self.expected_generation = Some(stock.generation() + 1);
+                                return Ok(first);
+                            }
+                        }
+                    }
                     self.phase = if self.ramp.is_empty() {
                         Phase::Lead
                     } else {

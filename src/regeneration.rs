@@ -254,6 +254,9 @@ impl Store {
         if m.rapid_retracts {
             inputs["rapid_retracts"] = true.into();
         }
+        if let Some(over) = m.rapid_descent_clearance_mm {
+            inputs["rapid_descent_clearance_mm"] = over.into();
+        }
         // Without a height-field premise an operation lowers no cell from its
         // own passes together (`Stock::union_covered`): its deltas differ.
         if producer.stock()?.passes_unproven() {
@@ -826,11 +829,7 @@ fn uncached<C: CancelSignal>(
         let guard =
             crate::limits::LinkGuard::new(operation.limits(), tool, manifest.sweep.tolerance_mm)?;
         while let Some(motion) = plan.next_motion_with_stock(producer.stock().unwrap(), cancel)? {
-            let motion = manifest.retract_policy(
-                motion,
-                producer.stock().unwrap(),
-                operation.declares_retract_feed(),
-            );
+            let motion = manifest.rapid_policy(operation, motion, producer.stock().unwrap());
             let moves = producer.leave_along_tool(operation, motion, cancel)?;
             if moves.len() > 1 {
                 plan.retract_split()?;
@@ -1236,11 +1235,9 @@ fn cached<C: CancelSignal>(
                 let _profile = crate::planning_profile::span("regeneration.plan.next");
                 plan.next_motion_with_stock(producer.stock()?, cancel)?
             } {
-                let motion = producer.manifest().retract_policy(
-                    motion,
-                    producer.stock()?,
-                    op.declares_retract_feed(),
-                );
+                let motion = producer
+                    .manifest()
+                    .rapid_policy(&op, motion, producer.stock()?);
                 if let Some(g) = &guard {
                     g.check(&motion)?;
                 }
