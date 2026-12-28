@@ -291,8 +291,14 @@ pub(super) fn arrivals(a: Point, b: Pose, radius: f64) -> Vec<Way> {
     ways
 }
 
-/// The arc (or the line) from `p`, left along the unit direction `t`, to `q`.
-/// `None`: they are one point, or `q` lies straight behind.
+/// The widest arc made (mm): half of what a motion's coordinates may be, so
+/// that its centre is one (`Curve::prepare`).
+const WIDEST: f64 = 5e5;
+
+/// The arc from `p`, left along the unit direction `t`, to `q`; the line where
+/// the arc is no more bent than one of radius `WIDEST`. That moves a stroke of
+/// a millimetre by a quarter of a nanometre, and every stroke is certified as
+/// it is made. `None`: they are one point, or `q` lies straight behind.
 fn arc_along(p: Point, t: Point, q: Point) -> Option<Stroke> {
     let d = [q[0] - p[0], q[1] - p[1]];
     let length = metallic::hypot(d[0], d[1]);
@@ -304,6 +310,10 @@ fn arc_along(p: Point, t: Point, q: Point) -> Option<Stroke> {
         return Some(Stroke::line(p, q));
     }
     let s = length * length / (2. * cross);
+    if s.abs() > WIDEST {
+        // (Nearly straight behind, it would be almost the whole circle.)
+        return (dot > 0.).then(|| Stroke::line(p, q));
+    }
     Some(Stroke {
         a: p,
         b: q,
@@ -1430,6 +1440,22 @@ mod tests {
             assert_eq!(arcs.len(), 1, "{degrees}: {arcs:?}");
             let off = distance([0., 0.], arcs[0]);
             assert!((off - t * (w / 4.).tan()).abs() < 1e-9, "{degrees}: {off}");
+        }
+        // Directions a hair apart: the centre of an arc between them would lie
+        // farther off than a motion's coordinates go, and the move be refused.
+        for w in [1e-9, 6e-8, 1e-6] {
+            let a = Pose {
+                p: [1., -3.],
+                t: [1., 0.],
+            };
+            let b = Pose {
+                p: [1.077, -3. + 0.077 * w / 2.],
+                t: [w.cos(), w.sin()],
+            };
+            for s in biarc(a, b).unwrap() {
+                assert!(s.curve(0.).prepare(1e-5).is_ok(), "{w}: {s:?}");
+                assert_eq!(s.arc.is_some(), w == 1e-6, "{w}: {s:?}");
+            }
         }
         // Between any two poses that face each other within a right angle.
         let mut random = Random(5);

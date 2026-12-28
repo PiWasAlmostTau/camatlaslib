@@ -33,7 +33,7 @@ No issue or pull request is opened on the original unless the fork's owner asks.
 ## Our changes
 
 The first two are on `fix/steering-grid-standing-stock`, the third on `fix/steering-windows` on top of them, the
-fourth on `fix/rapid-descents`:
+fourth on `fix/rapid-descents`, the fifth on `fix/flat-arcs`:
 
 | What was wrong | What changed |
 |---|---|
@@ -41,6 +41,7 @@ fourth on `fix/rapid-descents`:
 | "this is a planner defect" for a pass round an outside corner | the planner keeps off a corner as far as its own exact check asks |
 | the same refusal for memory where the leftovers are spread over the part | each group of leftovers is planned with a small grid of its own, and walls already cut no longer count as leftovers |
 | a plunge is fed from a height over the whole block, through air where the stock is gone | `Setup(rapid_descent_clearance_mm=...)`, off by default: a rapid to that far over the stock that still stands |
+| "circular motion needs finite center" in adaptive roughing: a corner so slight that the arc round it is kilometres wide | such an arc is made a line |
 
 ## Known and not fixed yet
 
