@@ -1382,6 +1382,8 @@ pub struct RoughingPlan {
     /// stock stands higher above the floor than the cutting length.
     move_depth: Option<crate::reach::MoveDepth>,
     no_op_stock_identity: Option<u64>,
+    /// Whether the levels know where stock stands (`standing_box`).
+    standing_checked: bool,
     part_depth_limit: Option<f64>,
     depth_policy_checked: bool,
     height_guard_mm: f64,
@@ -2473,6 +2475,7 @@ impl RoughingPlan {
             height_guard_mm: 16. * op.tolerance_mm,
             plans,
             activated: false,
+            standing_checked: false,
             spec: spec.clone(),
             position: initial,
             next_id: first_id,
@@ -2573,6 +2576,25 @@ impl RoughingPlan {
             proof.maximum_upper_z_mm = Some(maximum);
             proof.generation = Some(stock.generation());
             self.generation = Some(stock.generation());
+        }
+        if !self.standing_checked {
+            let bounds = {
+                let plans: Vec<&EngagementFrontPlan> = self
+                    .plans
+                    .iter()
+                    .filter_map(|p| match p {
+                        LayerPlan::Engagement(p) => Some(&**p),
+                        LayerPlan::Pocket(_) => None,
+                    })
+                    .collect();
+                EngagementFrontPlan::standing_box(&plans, stock, cancel)?
+            };
+            for plan in &mut self.plans {
+                if let LayerPlan::Engagement(p) = plan {
+                    p.steer_where_stock_stands(bounds);
+                }
+            }
+            self.standing_checked = true;
         }
         loop {
             check(cancel)?;

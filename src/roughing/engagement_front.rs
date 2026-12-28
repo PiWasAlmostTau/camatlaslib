@@ -3105,6 +3105,10 @@ pub(crate) struct EngagementFrontPlan {
     /// The box the steering grid of a large blank is cut to (`steer_within`);
     /// None: this level's own region.
     steered: Option<[f64; 4]>,
+    /// The part of that box a large grid needs, where the stock this
+    /// operation starts from is mostly cut (`standing_box`); one box for all
+    /// its levels. None: all of it.
+    standing: Option<[f64; 4]>,
     /// Where the level leaves the cutter (`leave_for_next`).
     leave: Leave,
     /// The cutter's true position while the level is entered from the one
@@ -3361,6 +3365,7 @@ impl EngagementFrontPlan {
             refuse_unentered: false,
             entry_areas_checked: false,
             steered: None,
+            standing: None,
             leave: Leave::default(),
             rise_from: None,
             at_wall: false,
@@ -3431,6 +3436,158 @@ impl EngagementFrontPlan {
     }
     pub(crate) fn steer_within(&mut self, bounds: Option<[f64; 4]>) {
         self.steered = bounds;
+    }
+    pub(crate) fn steer_where_stock_stands(&mut self, bounds: Option<[f64; 4]>) {
+        self.standing = bounds;
+    }
+    /// How far from standing stock this level looks at the steering grid,
+    /// beyond the margin every grid has round its box: along a routed link
+    /// (`choose_approach`: no longer than 18 r) and round it (`routed_link`:
+    /// no wider than 6.5 r), and along a ramp from the top of the stock.
+    fn standing_reach(&self) -> f64 {
+        let ramp = self.entry.ramp().map_or(0., |ramp| {
+            (self.spec.max_mm[2] + self.ramp_clearance.unwrap_or(0.) - self.z).max(0.)
+                / metallic::tan(ramp.angle_rad)
+        });
+        26. * self.r + ramp
+    }
+    /// How far over a level a stock cell's upper bound must be for the cell to
+    /// hold material: the last cut's own proof ends within this of it.
+    fn material_guard(&self) -> f64 {
+        16. * self.op.tolerance_mm
+    }
+    /// The box of the stock cells this level may have to cut: those that hold
+    /// material for its steering grid and that its region touches. No cell is
+    /// missed: a cell the region's boundary passes through counts, and any
+    /// other is inside or outside as its centre is.
+    fn standing_bounds(
+        &self,
+        stock: &Stock,
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<[f64; 4]>, String> {
+        let [nx, ny] = stock.dimensions();
+        let step = stock.cell_widths_mm();
+        let low = stock.spec().min_mm;
+        let cells = stock.cells();
+        let mut edges = vec![];
+        for part in &self.guides.source_region().definition().components {
+            for ring in std::iter::once(&part.outer).chain(&part.holes) {
+                flatten(ring, step[0].min(step[1]) / 8., &mut edges);
+            }
+        }
+        // The cells from `a` to `b` along an axis, and one more each way: the
+        // chords of an arc are up to an eighth of a cell off it.
+        let span = |a: f64, b: f64, axis: usize, n: usize| {
+            let at = |v: f64| ((v - low[axis]) / step[axis]).floor();
+            let from = (at(a.min(b)) - 1.).max(0.);
+            let to = (at(a.max(b)) + 1.).min(n as f64 - 1.);
+            (from <= to).then_some((from as usize, to as usize))
+        };
+        let mut touched = vec![false; nx * ny];
+        let mut crossings: Vec<Vec<f64>> = vec![vec![]; ny];
+        for (i, &(a, b)) in edges.iter().enumerate() {
+            if i.is_multiple_of(1024) && cancel.is_cancelled() {
+                return Err("engagement_front planning cancelled".into());
+            }
+            let Some((j0, j1)) = span(a[1], b[1], 1, ny) else {
+                continue;
+            };
+            for j in j0..=j1 {
+                // The stretch of the edge beside this row and its neighbours.
+                let row = low[1] + j as f64 * step[1];
+                let at = |y: f64| {
+                    let t = ((y - a[1]) / (b[1] - a[1])).clamp(0., 1.);
+                    a[0] + t * (b[0] - a[0])
+                };
+                let (x0, x1) = if a[1] == b[1] {
+                    (a[0], b[0])
+                } else {
+                    (at(row - step[1]), at(row + 2. * step[1]))
+                };
+                if let Some((i0, i1)) = span(x0, x1, 0, nx) {
+                    touched[j * nx + i0..=j * nx + i1].fill(true);
+                }
+                let y = row + 0.5 * step[1];
+                if (a[1] > y) != (b[1] > y) {
+                    crossings[j].push(a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]));
+                }
+            }
+        }
+        let mut found: Option<[usize; 4]> = None;
+        for (j, row) in crossings.iter_mut().enumerate() {
+            if j.is_multiple_of(256) && cancel.is_cancelled() {
+                return Err("engagement_front planning cancelled".into());
+            }
+            row.sort_by(f64::total_cmp);
+            let mut passed = 0;
+            for i in 0..nx {
+                let x = low[0] + (i as f64 + 0.5) * step[0];
+                while row.get(passed).is_some_and(|&at| at <= x) {
+                    passed += 1;
+                }
+                let k = j * nx + i;
+                if (touched[k] || passed % 2 == 1)
+                    && cells[k].upper_mm > self.z + self.material_guard()
+                {
+                    let b = found.get_or_insert([i, j, i, j]);
+                    *b = [b[0].min(i), b[1].min(j), b[2].max(i), b[3].max(j)];
+                }
+            }
+        }
+        Ok(found.map(|b| {
+            [
+                low[0] + b[0] as f64 * step[0],
+                low[1] + b[1] as f64 * step[1],
+                low[0] + (b[2] + 1) as f64 * step[0],
+                low[1] + (b[3] + 1) as f64 * step[1],
+            ]
+        }))
+    }
+    /// The box that holds everything the levels `plans` of one operation can
+    /// still cut and all they look at round it; `None` where that is no less
+    /// than their regions. A rest operation on a large part has a few corners
+    /// to cut, and its grid need not span the part (#193).
+    ///
+    /// Stock only ever gets lower, so what does not stand when the operation
+    /// starts does not stand later: one box serves every level, and each
+    /// hands its cleared heights on to the next.
+    pub(crate) fn standing_box(
+        plans: &[&Self],
+        stock: &Stock,
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<[f64; 4]>, String> {
+        let around = |a: [f64; 4], b: [f64; 4]| {
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]
+        };
+        let Some(whole) = plans
+            .iter()
+            .filter_map(|p| p.steered.or_else(|| p.region_bounds()))
+            .reduce(around)
+        else {
+            return Ok(None);
+        };
+        let mut standing: Option<[f64; 4]> = None;
+        for plan in plans {
+            if let Some(b) = plan.standing_bounds(stock, cancel)? {
+                let reach = plan.standing_reach();
+                let b = [b[0] - reach, b[1] - reach, b[2] + reach, b[3] + reach];
+                standing = Some(standing.map_or(b, |s| around(s, b)));
+            }
+        }
+        // Nothing stands: any place will do to find that out.
+        let b = standing.unwrap_or([whole[0], whole[1], whole[0], whole[1]]);
+        let b = [
+            b[0].max(whole[0]),
+            b[1].max(whole[1]),
+            b[2].min(whole[2]),
+            b[3].min(whole[3]),
+        ];
+        Ok((b != whole && b[0] <= b[2] && b[1] <= b[3]).then_some(b))
     }
     /// Where to leave the cutter when the level is done.
     pub(crate) fn leave_for_next(&mut self, leave: Leave) {
@@ -3591,9 +3748,18 @@ impl EngagementFrontPlan {
         // the operation region can contain reachable material. Its exact
         // prepared bounds include arcs; the same exterior margin keeps the
         // grid border outside all region, cutter and steering queries (#193).
+        // Where most of that region is cut already, only what still stands
+        // needs a grid (`standing_box`).
         if cells(nx, ny) > DENSE_CELLS as u128
-            && let Some(bounds) = self.steered.or_else(|| self.region_bounds())
+            && let Some(bounds) = self
+                .standing
+                .or(self.steered)
+                .or_else(|| self.region_bounds())
         {
+            let what = match self.standing {
+                Some(_) => "standing stock in the operation region",
+                None => "operation region",
+            };
             let lo = [
                 (((bounds[0] - margin - x0) / c).floor() - 1.).max(0.) as usize,
                 (((bounds[1] - margin - y0) / c).floor() - 1.).max(0.) as usize,
@@ -3606,7 +3772,7 @@ impl EngagementFrontPlan {
             let cropped = [hi[0].saturating_sub(lo[0]), hi[1].saturating_sub(lo[1])];
             if cropped[0] > 0 && cropped[1] > 0 && cells(cropped[0], cropped[1]) < cells(nx, ny) {
                 self.report.diagnostics.push(format!(
-                        "steering grid bounded to the operation region: {nx} x {ny} -> {} x {} cells at unchanged {c} mm resolution",
+                        "steering grid bounded to the {what}: {nx} x {ny} -> {} x {} cells at unchanged {c} mm resolution",
                         cropped[0], cropped[1]
                     ));
                 x0 += lo[0] as f64 * c;
@@ -3810,7 +3976,7 @@ impl EngagementFrontPlan {
         let cells = stock.cells();
         let smin = stock.spec().min_mm;
         let tiled = n > DENSE_CELLS;
-        let material_guard = 16. * self.op.tolerance_mm;
+        let material_guard = self.material_guard();
         let stock_above = (0..n)
             .map(|k| {
                 let p = g.center(k);
@@ -11353,6 +11519,66 @@ mod tests {
         let error =
             crate::resources::with_memory_budget(1 << 20, || whole.grid_for(&stock)).unwrap_err();
         assert!(error.contains("CAMLIB_MEMORY_BUDGET_BYTES"), "{error}");
+    }
+
+    #[test]
+    fn standing_bounds_hold_every_uncut_stock_cell_the_region_touches() {
+        // Two semicircles between x=0 and x=20 whose vertices are at x=10; a
+        // slanted needle thinner than a stock cell; both far from the edges
+        // of the blank, which is uncut.
+        for (vertices, extent) in [
+            (
+                serde_json::json!([[110., 100., 1.], [110., 120., 1.]]),
+                [100., 100., 120., 120.],
+            ),
+            (
+                serde_json::json!([[100., 100., 0.], [160.02, 131., 0.], [160., 131.02, 0.]]),
+                [100., 100., 160.02, 131.02],
+            ),
+        ] {
+            let (plan, stock) = bounded_grid_plan(300., Some(vertices));
+            let b = plan
+                .standing_bounds(&stock, &NeverCancelled)
+                .unwrap()
+                .unwrap();
+            let step = stock.cell_widths_mm();
+            for axis in 0..2 {
+                assert!(b[axis] <= extent[axis] && b[axis + 2] >= extent[axis + 2]);
+                assert!(b[axis] >= extent[axis] - 3. * step[axis]);
+                assert!(b[axis + 2] <= extent[axis + 2] + 3. * step[axis]);
+            }
+            assert!(plan.standing_bounds(&stock, &|| true).is_err());
+        }
+    }
+
+    #[test]
+    fn a_large_grid_spans_what_stands_and_a_fitting_or_uncut_one_is_unchanged() {
+        let square =
+            |a: f64, b: f64| serde_json::json!([[a, a, 0.], [b, a, 0.], [b, b, 0.], [a, b, 0.]]);
+        // All of the region stands: the box is no less, so there is none.
+        let (plan, stock) = bounded_grid_plan(1000., Some(square(0., 1000.)));
+        assert_eq!(
+            EngagementFrontPlan::standing_box(&[&plan], &stock, &NeverCancelled).unwrap(),
+            None
+        );
+        // Told that only one corner stands, the grid has the same lattice
+        // over that corner alone, and needs little memory.
+        let (mut whole, _) = bounded_grid_plan(1000., Some(square(0., 1000.)));
+        let all =
+            crate::resources::with_memory_budget(u64::MAX, || whole.grid_for(&stock)).unwrap();
+        let (mut corner, _) = bounded_grid_plan(1000., Some(square(0., 1000.)));
+        corner.steer_where_stock_stands(Some([900., 900., 1000., 1000.]));
+        let part =
+            crate::resources::with_memory_budget(1 << 30, || corner.grid_for(&stock)).unwrap();
+        assert_eq!(part.c, all.c);
+        assert!(part.nx * part.ny < all.nx * all.ny / 50);
+        let cells = [(part.x0 - all.x0) / all.c, (part.y0 - all.y0) / all.c];
+        assert!(cells.iter().all(|k| (k - k.round()).abs() < 1e-6));
+        // A grid that fits as it is stays the same.
+        let (mut small, stock) = bounded_grid_plan(25., None);
+        let before = small.grid_for(&stock).unwrap();
+        small.steer_where_stock_stands(Some([0., 0., 1., 1.]));
+        assert_eq!(small.grid_for(&stock).unwrap(), before);
     }
 
     #[test]

@@ -814,7 +814,11 @@ no full-width slotting, for hard materials and high-speed toolpaths.
   cuts it.
 - **Large adaptive layers** use the same stock-aligned steering resolution as
   small ones. Above 64 million cells, the planner first bounds the grid to
-  the operation, including arc extrema and the exterior margin. If the
+  the operation, including arc extrema and the exterior margin. `Roughing`
+  bounds it further, to the committed stock that still stands in the region
+  when the operation starts and what the planner looks at round it, so
+  roughing the rest of a few places on a large part needs a grid of those
+  places. The resolution and the passes stay the same. If the
   bounded grid still exceeds that threshold, each front-search tile reads
   enough neighbouring cells to see the entire cutter disk and steering band.
   Uniform cleared heights share storage, and each entry-search tile tracks
