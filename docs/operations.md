@@ -155,8 +155,11 @@ side: as with Parallel's one-way rows, along X they cut conventional and
 along Y climb (clockwise spindle), and `reverse=True` swaps each.
 `cutting_sense="climb"` or `"conventional"` sets `reverse` to match; it needs
 `mode="one_way"` (zigzag rows cut both ways) and an explicit axis, and is
-refused otherwise. Flat end mills and declared indexable face/high-feed
-mills. Indexable rows use the profile's floor-cutting width, and each stepdown
+refused otherwise. Flat and bull-nose end mills and declared indexable
+face/high-feed mills. A bull nose's rows, and an indexable mill's, use the
+width that cuts the floor, without the corners: `stepover_mm` is at most that
+width and `edge_overlap_mm` at most half of it (a bull nose's default is at
+most a quarter). An indexable mill's stepdown
 must respect the assembly's maximum depth of cut. See
 [indexable geometry and limits](indexable-geometry.md).
 
@@ -288,7 +291,21 @@ Required: `region`, `top_z_mm`, `floor_z_mm`, `stepdown_mm`, `stepover_mm`
 
 `region` is a `PlanarRegion`: outer boundaries with holes. **Holes are islands
 that are kept.** Boundaries are polygons (`Boundary.polygon`) or line/arc loops
-(`Boundary.circle`, or bulge vertices). Flat, center-cutting end mills.
+(`Boundary.circle`, or bulge vertices). Flat and bull-nose, center-cutting end
+mills.
+
+With a bull nose (`BullEndMill`) the walls are cut to the same place as with a
+flat end mill, and the corner leaves its round along the foot of every wall.
+The rows may be no further apart than the width of the flat bottom, and
+`wall_passes` than half of it (in a corner their loops lie further apart), so
+that no ridge stays between them; a bull nose that is all corner is refused.
+The report's geometric residual is `unknown`, since disks do not describe the
+round: ask the material report. `Contour` and `Facing` take one too, by the
+same rule for their passes, without `engagement_band`. `Roughing` and
+`AdaptivePocket` need a flat end mill. What a bull nose cut is not among the
+cuts later proofs read (feeding through cleared stock, a rest pass that skips
+what is gone, levels deeper than the flutes): there it lifts, cuts again or is
+refused where a flat end mill would not be.
 
 Declared [indexable mills](indexable-geometry.md) also support Pocket (with
 exterior air entry, a permitted helix, or a verified linear `RampEntry`) and

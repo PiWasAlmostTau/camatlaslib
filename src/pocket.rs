@@ -462,10 +462,11 @@ impl PocketOperation {
         }
         if !valid_id(&self.id)
             || self.tool != assembly.id
-            || (!matches!(cutter.shape, CutterShape::Flat) && cutter.shape.indexable().is_none())
+            || (!matches!(cutter.shape, CutterShape::Flat | CutterShape::Bull { .. })
+                && cutter.shape.indexable().is_none())
             || (!cutter.center_cutting && cutter.shape.indexable().is_none())
         {
-            return Err("baseline pocket requires stable operation/tool IDs and a flat center-cutting end mill".into());
+            return Err("baseline pocket requires stable operation/tool IDs and a flat or bull-nose center-cutting end mill".into());
         }
         if self
             .max_stay_down_mm
@@ -491,7 +492,8 @@ impl PocketOperation {
         ];
         let guard = 16. * self.tolerance_mm;
         // First failing rule, named precisely, so authors can fix their input.
-        let checks: [(bool, String); 20] = [
+        let flat_width = 2. * cutter.flat_bottom_radius_mm().unwrap_or(radius);
+        let checks: [(bool, String); 21] = [
             (
                 values.iter().all(|v| v.is_finite()),
                 "all numeric parameters must be finite".into(),
@@ -520,6 +522,14 @@ impl PocketOperation {
                 self.stepover_mm <= radius,
                 format!(
                     "stepover_mm {} must not exceed the tool radius {radius}",
+                    self.stepover_mm
+                ),
+            ),
+            (
+                // Rows wider apart leave a ridge between two corners.
+                !matches!(cutter.shape, CutterShape::Bull { .. }) || self.stepover_mm <= flat_width,
+                format!(
+                    "stepover_mm {} must not exceed the width of the bull nose's flat bottom {flat_width}",
                     self.stepover_mm
                 ),
             ),
@@ -2149,6 +2159,13 @@ impl PocketPlan {
             return Err("invalid adaptive guide radius".into());
         }
         op.validate_authoring(assembly, cutter, initial, radius, depth_reserve_mm)?;
+        let bull = matches!(cutter.shape, CutterShape::Bull { .. });
+        if bull && !matches!(mode, GuideMode::Raster(None)) {
+            return Err(format!(
+                "pocket {}: adaptive clearing needs a flat end mill; a bull nose clears with Pocket",
+                op.id
+            ));
+        }
         let target = op.floor_z_mm + op.bottom_allowance_mm;
         let reach: [(bool, String); 5] = [
             (
@@ -2247,11 +2264,14 @@ impl PocketPlan {
                 if w.count > 1
                     && !(w.stepover_mm.is_finite()
                         && w.stepover_mm > 16. * op.tolerance_mm
-                        && w.stepover_mm <= cutter.diameter_mm)
+                        && w.stepover_mm <= cutter.widest_wall_step().0)
                 {
                     return Err(format!(
-                        "pocket {}: wall_passes stepover_mm {} must be positive and at most the cutter diameter {}",
-                        op.id, w.stepover_mm, cutter.diameter_mm
+                        "pocket {}: wall_passes stepover_mm {} must be positive and at most the {} {}",
+                        op.id,
+                        w.stepover_mm,
+                        cutter.widest_wall_step().1,
+                        cutter.widest_wall_step().0
                     ));
                 }
                 (1..w.count)
@@ -2449,13 +2469,16 @@ impl PocketPlan {
         if cutter.shape.indexable().is_some() {
             diagnostics.push("indexable cutter: planar disk coverage does not describe the shoulder or curved floor; geometric residual is unknown, use the material report from the actual swept stock".into());
         }
+        if bull {
+            diagnostics.push("bull nose: the corner leaves its own radius along the foot of every wall; planar disk coverage does not describe it, so the geometric residual is unknown: use the material report from the actual swept stock".into());
+        }
         diagnostics.push(if op.entry.as_ref().is_some_and(|e| e.ramp().is_some()) {
             "ramp entry descends along source-admitted cutting strokes from the level above; assembly, fixture and machine verification is separate".into()
         } else if op.entry.as_ref().is_some_and(|e|e.policy()!=crate::entry::EntryPolicy::Helix) {
             "entry uses whole-source admitted disks/routes; air descent requires the entire seed disk outside original stock; enclosed helix requires explicit policy; assembly/fixture/machine verification is separate".into()
         } else if op.entry.is_some() {
             "helical entry uses whole-source admitted circle/routes; assembly, fixture and machine verification is separate".into()
-        } else { "vertical entry requires a center-cutting flat tool; shank, holder, fixture and machine checks remain unverified".into() });
+        } else { "vertical entry requires a center-cutting tool; shank, holder, fixture and machine checks remain unverified".into() });
         if strokes.is_empty() {
             diagnostics
                 .push("no cutter-center region remains: operation emits no cutting motion".into());
@@ -2499,7 +2522,7 @@ impl PocketPlan {
             boundary_strokes: strokes.len() - raster_strokes,
             center_components: construction.after_components,
             applied_clearance_mm: construction.applied_offset_mm.unwrap(),
-            geometric_residual_status: if cutter.shape.indexable().is_some() {
+            geometric_residual_status: if bull || cutter.shape.indexable().is_some() {
                 ResidualStatus::Unknown
             } else {
                 ResidualStatus::Pending

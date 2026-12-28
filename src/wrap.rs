@@ -787,7 +787,13 @@ impl WrapPlan {
             } => {
                 let (Some(floor), true) = (
                     floor,
-                    op.work.has_outline() && matches!(cutter.definition().shape, CutterShape::Flat),
+                    // A bull nose's flank starts higher, where the wall is
+                    // off by less: a flat end's is the most it can be.
+                    op.work.has_outline()
+                        && matches!(
+                            cutter.definition().shape,
+                            CutterShape::Flat | CutterShape::Bull { .. }
+                        ),
                 ) else {
                     return Ok(None);
                 };

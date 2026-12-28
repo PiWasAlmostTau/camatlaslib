@@ -407,7 +407,8 @@ impl FacingPlan {
                 .floor_radius()
                 .ok_or("facing: mounted inserts must reach the declared tip plane Z=0")?
         } else {
-            r
+            // (The shape is checked below.)
+            cutter.flat_bottom_radius_mm().unwrap_or(r)
         };
         if let Some(m) = cutter.shape.indexable()
             && op.stepdown_mm > m.max_depth_of_cut_mm
@@ -418,7 +419,11 @@ impl FacingPlan {
             ));
         }
         let guard = 16. * op.tolerance_mm;
-        let overlap = op.edge_overlap_mm.unwrap_or(cutter.diameter_mm * 0.1);
+        let overlap = op.edge_overlap_mm.unwrap_or(match cutter.shape {
+            // (A bull nose may have hardly any floor to give.)
+            CutterShape::Bull { .. } => (cutter.diameter_mm * 0.1).min(floor_r / 2.),
+            _ => cutter.diameter_mm * 0.1,
+        });
         let numbers = [
             op.floor_z_mm,
             op.stepdown_mm,
@@ -448,9 +453,12 @@ impl FacingPlan {
                 (
                     matches!(
                         cutter.shape,
-                        CutterShape::Flat | CutterShape::Indexable { .. }
+                        CutterShape::Flat
+                            | CutterShape::Bull { .. }
+                            | CutterShape::Indexable { .. }
                     ),
-                    "facing needs a flat end mill or a declared indexable milling cutter".into(),
+                    "facing needs a flat or bull-nose end mill or a declared indexable milling cutter"
+                        .into(),
                 ),
                 (
                     numbers.iter().all(|n| n.is_finite()),
@@ -493,7 +501,7 @@ impl FacingPlan {
                 (
                     (0. ..=floor_r - guard).contains(&overlap),
                     format!(
-                        "edge_overlap_mm {overlap} must be between 0 and the cutter radius {r}"
+                        "edge_overlap_mm {overlap} must be between 0 and the floor-cutting radius {floor_r}"
                     ),
                 ),
                 (
@@ -583,6 +591,12 @@ impl FacingPlan {
             if !(band_low > 0. && band_low <= band_high && band_high <= 1.) {
                 return Err(format!(
                     "facing {}: engagement_band ({band_low}, {band_high}) must be fractions of the cutter diameter with 0 < low <= high <= 1",
+                    op.id
+                ));
+            }
+            if matches!(cutter.shape, CutterShape::Bull { .. }) {
+                return Err(format!(
+                    "facing {}: engagement_band is unavailable with a bull nose: its rows are placed by the flat bottom, while its corners reach further into the stock; use a flat end mill or leave the band out",
                     op.id
                 ));
             }

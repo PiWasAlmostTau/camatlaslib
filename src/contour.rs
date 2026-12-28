@@ -436,11 +436,14 @@ impl ContourPlan {
                 if w.count > 1
                     && !(w.stepover_mm.is_finite()
                         && w.stepover_mm > 16. * op.tolerance_mm
-                        && w.stepover_mm <= cutter.diameter_mm)
+                        && w.stepover_mm <= cutter.widest_wall_step().0)
                 {
                     return Err(format!(
-                        "contour {}: wall_passes stepover_mm {} must be positive and at most the cutter diameter {}",
-                        op.id, w.stepover_mm, cutter.diameter_mm
+                        "contour {}: wall_passes stepover_mm {} must be positive and at most the {} {}",
+                        op.id,
+                        w.stepover_mm,
+                        cutter.widest_wall_step().1,
+                        cutter.widest_wall_step().0
                     ));
                 }
                 if w.count > 1 && op.tabs.is_some() {
@@ -487,8 +490,8 @@ impl ContourPlan {
                     ),
                 ),
                 (
-                    (matches!(cutter.shape, CutterShape::Flat) && cutter.center_cutting) || cutter.shape.indexable().is_some(),
-                    "contour needs a flat, center-cutting end mill".into(),
+                    (matches!(cutter.shape, CutterShape::Flat | CutterShape::Bull { .. }) && cutter.center_cutting) || cutter.shape.indexable().is_some(),
+                    "contour needs a flat or bull-nose, center-cutting end mill".into(),
                 ),
                 (
                     values.iter().all(|n| n.is_finite()),
@@ -729,6 +732,11 @@ impl ContourPlan {
         sides.extend(final_sides);
         scrap_left.extend(final_scrap);
         owners.extend(final_owners);
+        if let CutterShape::Bull { corner_radius_mm } = cutter.shape {
+            diagnostics.push(format!(
+                "bull nose: its corner leaves a round of {corner_radius_mm} mm along the foot of the wall, at the floor"
+            ));
+        }
         // Only the final pass (the last loops) finishes the wall.
         let unreached = unreached_material(
             &op,

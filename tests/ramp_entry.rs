@@ -748,7 +748,7 @@ fn pocket_ramp_does_not_admit_a_cutter_that_is_not_center_cutting() {
     let helix = PocketEntry::Helix(HelicalEntry::default());
     for entry in [None, Some(helix)] {
         let error = prepare(entry, false).unwrap_err();
-        assert!(error.contains("flat center-cutting end mill"), "{error}");
+        assert!(error.contains("flat or bull-nose center-cutting end mill"), "{error}");
     }
     // The same cutter, center cutting, ramps.
     let m = pocket_manifest(SLOT, Some(PocketEntry::Ramp(ramp(10.))));

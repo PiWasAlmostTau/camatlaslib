@@ -9,12 +9,13 @@
 //! - a move through the air goes half round, the shorter way, and so does
 //!   one that falls to a level through what the level then clears;
 //! - a row that clears an area (a pocket's, a facing's) goes once and a half
-//!   round. The cutter, of radius `r`, then sweeps all within `r + e` of the
-//!   centre, `e` the circle's radius and `e <= r`: every place within `r` of
-//!   the part of the row it replaces is, for that part lies within `e` of the
-//!   centre. So nothing is left that the straight row would have cut, and it
-//!   goes round only where the walls, their allowance and the operation's
-//!   limits are farther from the centre than `r + e`.
+//!   round. The cutter's flat bottom, of radius `r`, then sweeps all within
+//!   `r + e` of the centre, `e` the circle's radius and `e <= r`: every place
+//!   within `r` of the part of the row it replaces is, for that part lies
+//!   within `e` of the centre. So nothing is left that the straight row would
+//!   have cut, and it goes round only where the walls, their allowance and
+//!   the operation's limits are farther from the centre than the whole
+//!   cutter comes.
 //!
 //! A path may turn on the centre too, or be let down there. The tool then
 //! waits on the circle, goes down on it, and goes round to where the path
@@ -45,8 +46,9 @@ const OPEN: f64 = 1e4;
 #[derive(Default)]
 pub(super) struct Beside {
     area: Option<Area>,
-    /// The cutter's radius.
-    radius: f64,
+    /// The radius that cuts the floor: the cutter's, a bull nose's without
+    /// its corner.
+    floor_r: f64,
     /// The areas its moves between cuts keep out of.
     pub guard: Option<LinkGuard>,
     /// Moves that end on the centre, until one leaves it.
@@ -89,7 +91,7 @@ impl Beside {
         };
         Ok(Self {
             area,
-            radius,
+            floor_r: tool.cutter.flat_bottom_radius_mm().unwrap_or(radius),
             guard: LinkGuard::new(op.limits(), tool, tolerance_mm)?,
             held: vec![],
         })
@@ -346,7 +348,7 @@ impl<C: CancelSignal> Planner<'_, C> {
         // Both ends of the passage are off the circle, or on it.
         let ends = [passage[0].1.start(), passage[passage.len() - 1].1.end()].map(away);
         // The cutter still covers the middle of it.
-        let mut e = ends[0].min(ends[1]).min(self.beside.radius / 2.);
+        let mut e = ends[0].min(ends[1]).min(self.beside.floor_r / 2.);
         let mut clockwise = false;
         for (motion, curve) in passage {
             // On this circle C keeps up with the feed.

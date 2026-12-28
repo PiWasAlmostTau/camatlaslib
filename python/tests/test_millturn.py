@@ -693,6 +693,26 @@ class MillTurnTest(unittest.TestCase):
                     feeds = [words(line)["F"] for move in moves for line in post.block(move) if "F" in words(line)]
                     self.assertEqual(feeds, [2500, 200, 300])
 
+    def test_a_bull_nose_leaves_no_nib_on_the_centre(self):
+        # Its flat bottom alone, 0.6 in radius, cuts the floor: a circle as wide as the whole cutter allows goes round
+        # what stands on the centre.
+        bull = mill("face", 4, 10, 25, shape=(("corner_radius_mm", 1.4), ("kind", "bull")))
+        tools = tuple(t for t in TOOLS if t.tool.id != "face") + (LiveTool(bull, 8, 8, "axial"),)
+        around = PlanarRegion("r", (Component(Boundary.polygon(((-9, -6), (9, -6), (9, 6), (-9, 6)))),))
+        cut = dict(feed_mm_min=1500, plunge_mm_min=100, spindle_rpm=3000, coolant="flood")
+        pocket = camlib.Pocket("wide", "face", around, 0, -3, 1.5, 0.9, 5, tool_number=8, length_register=8, **cut)
+
+        def plan(path, on):
+            return job(*turned(), Mill(pocket, Face((0,), path)), on=on, live_tools=tools).plan()
+
+        polar, straight = plan("polar", axes(**HAAS_AXES)), plan("indexed", axes(y_travel_mm=(-30, 30)))
+        for x in range(-8, 9):
+            for y in range(-8, 9):
+                at = (x / 8 + 0.03, y / 8 + 0.03)
+                (_, one), (_, other) = polar.ray("z", at)[0][-1], straight.ray("z", at)[0][-1]
+                self.assertAlmostEqual(one, other, delta=1e-4, msg=f"{at}")
+                self.assertLess(one, -2.99)
+
     def test_the_polar_mode_moves_through_the_air_round_the_centre(self):
         # Work on the far side only: the way there and back passes over the centre, in the air (#746).
         on = axes(**HAAS_AXES)

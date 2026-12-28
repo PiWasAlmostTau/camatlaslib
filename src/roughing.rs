@@ -1727,6 +1727,13 @@ impl RoughingPlan {
             retract_z_mm: op.retract_z_mm,
             feed_z_mm: op.feed_z_mm,
         };
+        // The planners of roughing layers read what is cut from flat sweeps.
+        if matches!(tool.cutter.shape, crate::tool::CutterShape::Bull { .. }) {
+            return Err(format!(
+                "roughing {}: roughing needs a flat end mill; a bull nose clears with Pocket",
+                op.id
+            ));
+        }
         template.validate_authoring(tool, prepared_tool.cutter().definition(), initial, r, 0.)?;
         let raster = matches!(op.clearing, RoughingClearing::Raster { .. });
         let exterior_link = if let Some(feed) = op.link_feed_mm_min.filter(|_| raster) {

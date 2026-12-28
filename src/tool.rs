@@ -159,6 +159,27 @@ pub struct PreparedCutter {
 }
 
 impl Cutter {
+    /// Radius of the flat bottom of a flat or bull-nose end mill (0 for a bull
+    /// nose that is all corner). `None`: any other shape.
+    pub(crate) fn flat_bottom_radius_mm(&self) -> Option<f64> {
+        let radius = self.diameter_mm / 2.;
+        match self.shape {
+            CutterShape::Flat => Some(radius),
+            CutterShape::Bull { corner_radius_mm } => Some(radius - corner_radius_mm),
+            _ => None,
+        }
+    }
+    /// The widest step between two passes along a wall, and its name for a
+    /// refusal. In a corner two loops a step `s` apart leave a place
+    /// `s / (1 + sin a)` from both, `a` half the corner's angle: a bull nose
+    /// covers it with its flat bottom at any angle where the step is no more
+    /// than that bottom's radius. Other cutters keep their whole diameter.
+    pub(crate) fn widest_wall_step(&self) -> (f64, &'static str) {
+        match (&self.shape, self.flat_bottom_radius_mm()) {
+            (CutterShape::Bull { .. }, Some(r)) => (r, "radius of the bull nose's flat bottom"),
+            _ => (self.diameter_mm, "cutter diameter"),
+        }
+    }
     /// Whether the cutting part narrows toward the spindle: it then cuts
     /// under material above its widest section, which only tri-dexel stock
     /// represents.

@@ -34,7 +34,8 @@ No issue or pull request is opened on the original unless the fork's owner asks.
 
 The first two are on `fix/steering-grid-standing-stock`, the third on `fix/steering-windows` on top of them, the
 fourth on `fix/rapid-descents`, the fifth on `fix/flat-arcs`, the sixth on `fix/contact-proof`,
-the last on `fix/ring-windows`:
+the seventh on `fix/ring-windows`,
+the last on `fix/bull-nose`:
 
 | What was wrong | What changed |
 |---|---|
@@ -45,6 +46,7 @@ the last on `fix/ring-windows`:
 | "circular motion needs finite center" in adaptive roughing: a corner so slight that the arc round it is kilometres wide | such an arc is made a line |
 | adaptive roughing refused with "no proven contact bound" where a curved move runs through solid material | a level arc has at most half the cutter in contact, as a line has, and becomes entry motion at the entry feed |
 | rest roughing of a part whose outside was cut from another side goes round the whole part again, and takes minutes or is refused for memory | a pass along a wall looks at the stock's cells too, not only at the cuts along its own axis; a film within the outline's error is no leftover but for that pass; groups of leftovers are planned apart from 4 million grid cells, and from 18 cutter radii; the pass along a wall is no longer dropped where the cutter's centre runs outside the stock |
+| `Pocket`, `Contour` and `Facing` took no bull nose | they do, with rows no wider apart than its flat bottom and wall passes no wider than half of it; `Roughing` and `AdaptivePocket` still refuse one |
 
 ## Known and not fixed yet
 
@@ -56,7 +58,8 @@ Worst first, as Atlas meets them:
    minutes.
 3. Ramps and helices start at the operation's `top_z_mm`, through air where the stock there is already gone, and travel
    between passes stays over the whole block.
-4. `Roughing`, `Pocket` and `Contour` take no bull nose cutter, `Facing` no corner radius.
+4. `Roughing` and `AdaptivePocket` take no bull nose. What one cut is not known to later proofs: a pocket or a wall
+   deeper than its flutes is refused.
 5. `Waterline` with `slope_from_deg` leaves gaps along a vertical wall; two refusals on other shapes.
 6. `Scallop` can take minutes. A panic was seen once and has not been reproduced.
 7. `Pocket` fails to offset some valid outlines.
