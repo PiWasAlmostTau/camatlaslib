@@ -1788,6 +1788,12 @@ impl StreamProducer {
         }
         Ok(self.state.position)
     }
+    /// The program's first tool stands where its own words put it: an X or Y
+    /// they do not say exactly is half a step of the output off the declared
+    /// pose (`GCodeDecoder.stand_where_named`), which the caller has checked.
+    pub(crate) fn stand_at(&mut self, tip: Vec3) {
+        self.state.position = tip;
+    }
     fn gauge_length(&self, tool: &str) -> Result<f64, String> {
         self.state
             .manifest
@@ -2102,6 +2108,28 @@ impl StreamProducer {
             ..motion.clone()
         };
         Ok(self.within_travel(&over).is_ok().then_some(over))
+    }
+    /// Whether a tool change takes the spindle to a place of its own, in a
+    /// setup of a job on one stock. An operation's `clearance_z_mm` is above
+    /// everything between its cuts; what the machine has standing beside them,
+    /// a rotary table's platter, may be higher.
+    pub(crate) fn changed_beside_the_work(&self) -> bool {
+        let manifest = &self.state.manifest;
+        manifest.indexed.is_some()
+            && matches!(&manifest.tool_change, Some(ToolChangePose::Gauge(g)) if g.xy_mm.is_some())
+    }
+    /// The way from there over the work, to `to`: at the height the tool was
+    /// left at, before it comes down. None where it leaves the machine's
+    /// travel, and where the tool is over `to` already.
+    pub(crate) fn over_from_the_changer(
+        &self,
+        operation: &str,
+        tool: &str,
+        to: [f64; 2],
+    ) -> Result<Option<Motion>, String> {
+        let end = [to[0], to[1], self.state.position[2]];
+        let over = self.planned_rapid(operation, tool, end)?;
+        Ok(over.filter(|motion| self.within_travel(motion).is_ok()))
     }
     /// The moves that turn the machine to the job's next setup, each proven
     /// clear (`IndexedSetup::index_steps`), with consecutive ids; none when
