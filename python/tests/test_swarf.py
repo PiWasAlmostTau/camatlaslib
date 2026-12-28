@@ -84,6 +84,59 @@ class SwarfTest(unittest.TestCase):
         self.assertEqual(compared["gouge"]["assessment"], "within_tolerance", compared["gouge"])
         self.assertEqual(compared["residual"]["assessment"], "within_tolerance", compared["residual"])
 
+    def test_a_wall_as_low_as_a_chamfer_is_proven_where_the_flank_ends(self):
+        # A 45 degree edge round a boss, 0.2 mm high, with the flank of a bull nose held to start at its very foot. As the
+        # tool goes round, a place near the foot is as near the flank at one place of a move as it is to the flank's end
+        # at another: what is left there was proven only to 0.0012 mm, after seconds a patch.
+        rim = [math.radians(2 * k) for k in range(3)]
+        foot, head = ([(r * math.cos(a), r * math.sin(a), z) for a in rim] for r, z in ((8.0, 0.0), (7.8, 0.2)))
+        cutter = camlib.BullEndMill("bull", diameter=20, corner_radius=1.5, flute_length=25, overall_length=90)
+        tool = camlib.ToolAssembly("em", cutter, 45, 90, (camlib.HolderSection(45, 90, 20, 20),))
+        options = dict(side="right", direction="climb", wall_tolerance_mm=0.02, lead_radius_mm=2, clearance_z_mm=40)
+        wall = camlib.GuideWall(foot, head)
+        end = camlib.FootEnd(below_mm=1.5)
+        operation = camlib.Swarf(
+            "edge", tool, (wall,), end=end, tool_number=1, length_register=1, **options, **swarf.CUT
+        )
+        moves, report, _ = run(
+            dict(
+                stock=camlib.DexelStockSpec((-9, -9, -3), (9, 9, 0.2), cell_size_mm=0.5),
+                tools=(tool,),
+                operations=(operation,),
+                revision="1",
+                initial_position_mm=(0, 0, 60),
+            )
+        )
+        cuts = [m for m in moves if m["kind"] == "cut"]
+        poses = []
+        for motion in cuts:
+            start, stop = motion["curve"]["start"], motion["curve"]["end"]
+            for i in range(41):
+                tip = tuple(a + i / 40 * (b - a) for a, b in zip(start, stop))
+                poses.append((tip, axis_at(motion, i / 40)))
+
+        def off(point):
+            """The distance from the cutter, side and corner, over all its moves."""
+            nearest = math.inf
+            for tip, axis in poses:
+                d = tuple(a - b for a, b in zip(point, tip))
+                up = sum(a * b for a, b in zip(d, axis))
+                out = math.sqrt(max(0, sum(a * a for a in d) - up * up))
+                nearest = min(nearest, out - 10 if up >= 1.5 else math.hypot(out - 8.5, up - 1.5) - 1.5)
+            return nearest
+
+        found = max(
+            off(tuple((1 - v) * ((1 - s) * a + s * b) + v * ((1 - s) * c + s * d) for a, b, c, d in zip(*corners)))
+            for corners in ((foot[k], foot[k + 1], head[k], head[k + 1]) for k in range(2))
+            for s in (i / 10 for i in range(11))
+            for v in (i / 10 for i in range(11))
+        )
+        greatest = report["deviation_mm"][1]
+        self.assertGreaterEqual(greatest, found - 1e-6)
+        # The certificate's own resolution, a fiftieth of the tolerance, on top of what a place past the flank's end is
+        # counted to be off by, here 0.0003 mm: the cutter's corner is a little nearer.
+        self.assertLess(greatest, found + 0.02 / 50 + 0.0004)
+
     def test_an_upright_wall_keeps_the_tool_upright(self):
         moves, report, state = run(swarf.upright_setup())
         self.assertTrue(report["closed"])

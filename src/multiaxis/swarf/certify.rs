@@ -457,7 +457,10 @@ impl<'a> Sweep<'a> {
                 let near = self.nearest(Of::Flank, centre, cell.step.unwrap_or(hint));
                 hint = near.step;
                 found = found.max(near.score);
-                let bound = self.left_bound(patch, &cell, near.step);
+                let mut bound = self.left_bound(patch, &cell, near.step, None);
+                if bound > found + resolution {
+                    bound = bound.min(self.left_bound(patch, &cell, near.step, Some(near.t)));
+                }
                 if bound <= found + resolution || cell.depth >= DEPTH || work == 0 {
                     result = result.max(bound);
                     continue;
@@ -488,10 +491,21 @@ impl<'a> Sweep<'a> {
         Ok(result + ROUNDING_MM)
     }
 
-    fn left_bound(&self, patch: &Patch, cell: &Cell, index: usize) -> f64 {
+    /// The bound over `cell` with a ball for each corner: its nearest on the
+    /// move, or, with `at`, the nearest at that one place of it. Where two
+    /// places of a move are as near (one beside the flank, one past its end)
+    /// the corners' own places lie apart however small the cell is, and only
+    /// one place for all of them closes the bound.
+    fn left_bound(&self, patch: &Patch, cell: &Cell, index: usize, at: Option<f64>) -> f64 {
         let step = &self.steps[index];
         let points = corners(patch, cell.s, cell.v);
-        let near = points.map(|x| self.on_step(Of::Flank, x, index));
+        let near = match at {
+            None => points.map(|x| self.on_step(Of::Flank, x, index)),
+            Some(t) => {
+                let pose = step.pose(t);
+                points.map(|x| self.measure(Of::Flank, x, index, t, &pose))
+            }
+        };
         let turn = step.angle.abs() * spread(near.map(|n| n.t));
         let high = near.iter().fold(0f64, |m, n| m.max(n.height.abs()));
         let gap = largest(near.map(|n| n.gap))

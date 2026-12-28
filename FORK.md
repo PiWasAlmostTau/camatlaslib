@@ -35,7 +35,8 @@ No issue or pull request is opened on the original unless the fork's owner asks.
 The first two are on `fix/steering-grid-standing-stock`, the third on `fix/steering-windows` on top of them, the
 fourth on `fix/rapid-descents`, the fifth on `fix/flat-arcs`, the sixth on `fix/contact-proof`,
 the seventh on `fix/ring-windows`, the eighth on `fix/bull-nose`,
-the last on `fix/ramps-in-air`:
+the ninth on `fix/ramps-in-air`,
+the last on `fix/swarf-certificate`:
 
 | What was wrong | What changed |
 |---|---|
@@ -48,6 +49,7 @@ the last on `fix/ramps-in-air`:
 | rest roughing of a part whose outside was cut from another side goes round the whole part again, and takes minutes or is refused for memory | a pass along a wall looks at the stock's cells too, not only at the cuts along its own axis; a film within the outline's error is no leftover but for that pass; groups of leftovers are planned apart from 4 million grid cells, and from 18 cutter radii; the pass along a wall is no longer dropped where the cutter's centre runs outside the stock |
 | `Pocket`, `Contour` and `Facing` took no bull nose | they do, with rows no wider apart than its flat bottom and wall passes no wider than half of it; `Roughing` and `AdaptivePocket` still refuse one |
 | `Pocket`'s ramps start at `top_z_mm`, through air where an earlier operation has cut | where that is shorter, a ramp is made on a stretch of the pass where less stands, from there |
+| `Swarf` with a bull nose whose flank starts at the wall's foot takes many minutes | where one place of a move and the flank's end at another are as near a wall point, the certificate closes by one place for the whole cell, instead of halving it without end |
 
 ## Known and not fixed yet
 
@@ -55,8 +57,7 @@ Worst first, as Atlas meets them:
 
 1. One connected leftover that runs all over a large part (a thick skin left on every wall, stock given only as
    heights) still needs the large grid for a small cutter.
-2. Swarf on a single curved face, five-axis undercut finishing, and a small cutter with much stock left to clear take
-   minutes.
+2. Five-axis undercut finishing, and a small cutter with much stock left to clear, take minutes.
 3. `Contour`'s ramps and levels start at the block's top, through air where the stock there is already gone, a `Pocket`'s
    ramp into the pass along a wall with a skin on it starts at the level above, and travel between passes stays over the
    whole block.
