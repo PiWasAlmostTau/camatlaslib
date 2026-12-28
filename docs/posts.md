@@ -141,8 +141,8 @@ Key settings:
   offsets are only in the control, `tool_change_tip_within_mm=(x radius, z)`
   on the same mode states one bound instead (how far any tool's controlled
   point on the tool post can be from any other's): no `carriage_to_tip_mm`
-  is read, each `T` word after the first is followed by a rapid of X and Z
-  to the start position, and the decoder refuses any other block there.
+  is read, each `T` word is followed by a rapid of X and Z to the start
+  position, and the decoder refuses any other block there.
   When `tip_travel_mm` is also declared, the whole regroup region (the box
   about where the previous tool stopped and the rectangle to the start
   position) is checked against `tip_travel_mm` under the travel rule.
@@ -164,7 +164,9 @@ Key settings:
   inch", FANUC Series 0i-MODEL F for Lathe System Operator's Manual,
   B-64604EN-1/01, 3.2, Table 3.2 (a), p. 25), so a 1/2-13 UNC lead (1/13
   inch) is `F0.076923`; the FANUC lathe example post declares them for 3
-  decimal millimetre and 4 decimal inch output. Between `decimals` and 9.
+  decimal millimetre and 4 decimal inch output. A Haas lathe reads every `F`
+  to 6 decimals (Haas Lathe Programming Workbook, 2015, p. 24), which its
+  example post declares. Between `decimals` and 9.
 - **Curves**: `arcs`, `helices`, `planes` and `max_sweep_rad` declare which
   G2/G3 moves the controller takes.
 - `dialect`: the G/M codes. `GCodeDialect.linuxcnc()` is LinuxCNC 2.9; the
@@ -610,6 +612,76 @@ inches is `X2.2441`, 57.00014 mm): the block names the place and moves nothing
 These blocks stand outside the planned moves, and the decoders read them only
 where they name the position the machine is at: one that moves is refused.
 
+### Before the tool first comes down
+
+A program is run again for the next part, and finds the axes where the last
+run left them. An X or Y that no block has named by the time the tool first
+comes down is then wherever that part ended, over a clamp perhaps, and a rapid
+straight down from the declared start would go in there. So before the first
+move that goes below the height the tool has stood at, a post names X and Y in
+a traverse block at that height (a rapid, or the traverse feed where the
+machine's rapids run no straight line):
+
+```
+G0 X5 Y0
+G0 X5 Y0 Z3
+G1 X5 Y0 Z-4 F300
+```
+
+On the first run the block moves nothing. On the next it goes level from where
+the last run ended to there, at the height the last run ended at (a tool change
+that lifts Z first aside), and on a control whose rapids run each axis at its own
+rate anywhere in the rectangle between the two. That way is no move of the plan,
+and where the last run ended may be below the next blank: it is
+[followed and checked](#run-again-for-the-next-part) as the program is released.
+
+A program that goes over the work
+first (`G0 X40 Y30`, then `Z3`) names both on the way and is written as it
+always was, and so is one that begins with machine positions (`G53`). It holds
+after a tool change to a table position too: some controls skip the change, and
+its move, when the tool is already in the spindle (a Carvera does, see
+[its notes](carvera-post.md)).
+
+The word commands the axis through the actual work offset, for the reason
+above, so whether it may be written is decided from what the machine declares.
+`Machine.crash_model` states the travel of each axis and the error of the work
+offset (`work_error_min_mm`, `work_error_max_mm`). Where the axis stays inside
+its travel wherever that error puts it, the word is written. Where it might
+not, as on a mill that starts at home, or where no crash model is declared, it
+is left out, axis by axis. The program then rests on the machine standing at
+that X and Y each time it is run, and says so in
+`PostedProgram.premises` (`PostEngine.premises`, `premises` in the Rust post's
+report, and `report["premises"]` of a program with rotary axes). Declare the
+crash model, or start the setup somewhere that is not straight above its first
+cut, and the premise is gone.
+
+The decoded program is held to the same rule: where a word would have been
+safe, a program whose tool first comes down over an X or Y no earlier block has
+named is refused. A start that no word says (10 mm in inches is `X0.3937`,
+9.99998 mm) is read where its words put it, within half a step of the output
+(`GCodeDecoder.stand_where_named`).
+
+A lathe has no such choice to make: after its first tool is in place X and Z go
+to the start by their words, always. Run again, the change finds the turret
+where the last tool was put away, with that tool's tip at the start position,
+and the first tool's is off it by the difference of the two offsets. Both axes
+go in one rapid, and whatever their rates the tip stays in the rectangle between
+where the change left it and the start: the first tool is checked over it, against
+the new bar, before any program is written
+([Lathe tool changes](operations.md#the-first-tool-on-the-next-part)). The
+decoder refuses any other block there.
+
+```
+T0101
+G0 X60 Z20
+```
+
+A table with a beam has its own rule (above): the head is sent to X and Y before
+the beam fires. So have the bevel heads: under LinuxCNC and SINUMERIK 840D sl the
+head goes to its index position in machine coordinates, or is told X, Y and Z in
+full as the tool centre point mode starts; an EDGE Connect program is incremental:
+where the torch stands is where it cuts, and the report's premises say so.
+
 The default post (`GCodePost.on_motion`, and every controller post in
 `examples/` built on it), the native default formatter and the Rust posts
 (default, Haas NGC, Carvera) apply the rule alike. The state is
@@ -713,6 +785,67 @@ controller's moves, and each is checked against the planned motion it covers.
 Pass it with `job.post(..., post=MyShopPost)`. See
 [`examples/python_post.py`](../examples/python_post.py).
 
+### Run again for the next part
+
+The release of a mill's program (`Job.post_nc`, `PostedRun.export`, the Rust
+post) follows its second run from where the first one ends to where both stand at
+the same place (`src/second_run.rs`). Nothing of the job is simulated again. The
+way is made of what is known already:
+
+- **Where the run ends**: the program's last move, or the setup's
+  [`end_position`](#program-end-position), and what the end code moves where the
+  machine declares it (`MachineModel.program_end_route_mm`). A post that sends
+  the spindle to a machine Z itself after the last move (`G53 G0 Z0`) ends there.
+- **Which tool is in the spindle**: the program's last one. The first change of
+  the second run puts the first tool there, where the machine's tool change
+  leaves it: over the declared route, at Z home, at its table position, or in
+  place, higher or lower by the difference of the two gauge lengths. Where both
+  are the same tool some controls skip the change and its moves, so the way is
+  followed without them too. A retract the post writes itself before the change
+  (`G53 G0 Z0`) is run either way.
+- **What the first blocks name**, up to the first cut or until X, Y and Z are all
+  named: an axis goes where its word sends it, and stays where it is without one.
+- **The next blank**: the stock the program began with, not the one it left.
+
+The first tool, its neck, shank and holder, must be clear of the blank and of the
+fixtures and the part of the setup's scene, and its cutter of the avoid areas of
+the program's first operation, all along that way. So must the last tool where it
+stands when the new blank is put in. A finding has the kind and the route
+`second_run`, the two things that meet, where, and what to change:
+
+```
+run again for the next part, em10 runs into the next blank on its way to where
+the program starts: the run before ends with em10 at work X5 Y8 Z12. From X5 Y8
+Z12 to X45 Y8 Z12, its cutter is in it with the tip at X25 Y8 Z12. End the
+program clear of the next blank and of what holds it:
+Setup(end_position=EndPosition(gauge_z_mm=..., xy_mm=...)); a gauge_z_mm above
+90 is above everything declared
+```
+
+With a declared machine (`Machine.crash_model`) it is a violation where the tool
+certainly passes there, and `uncertain` otherwise: rapids that run each axis at
+its own rate, a change that may be skipped, a body known by its outer envelope
+([more](machine.md#the-second-run)). Without one, what the end code moves and how
+rapids run are not known, and rapids are taken as straight lines, as by every
+other check. What is found is then part of the `unchecked_machine` report
+(`PostedProgram.machine["findings"]`): it refuses nothing that
+`accept={"unchecked_machine"}` releases, and it is there to read. Such a program
+does not name X and Y before it goes down either (see above), so it goes down
+where the last run ended and across from there: ending higher does not help it,
+and the finding asks for an end over the start.
+
+The program itself is the same whatever is found. Not followed are:
+
+- lathes: the planner checks the first tool on the next bar
+  ([Operations](operations.md#the-first-tool-on-the-next-part));
+- plasma and laser tables: the head runs above the sheet between cuts, at a
+  height that is its controller's, and finds the sheet anew at every pierce;
+- a program that ends at a machine position of its own (`G53`) which is not where
+  its last move ended, without a crash model: only that says where it is beside
+  the work;
+- a machine with rotary axes without a crash model, since only that says what
+  turns with them.
+
 ## Machines with rotary axes
 
 A machine with one or two rotary axes, in the table or the head, is declared
@@ -790,7 +923,9 @@ have the tool at the planned places before and after each turn.
 Where the joints stand as the program starts is a premise:
 `RotarySetup.start_rotary_deg`, or the crash model's `initial_rotary_deg`.
 Without either the first setup needs its own index position, and the program
-turns every axis to it there.
+turns every axis to it there. A program that is told the angles writes no word
+for an axis that is there already. If it ends at another angle, the next part
+begins there: `report["premises"]` says which axis to put back.
 
 **The modes** (`RotarySetup.mode`):
 
@@ -845,8 +980,8 @@ Heads and the other modes are the Python posts'.
 ### Bevel heads
 
 `examples/bevel_head_post.py` posts [`BevelCut`](operations.md#plasma-and-laser-bevel-cutting-bevelcut)
-for a torch on a rotator and a tilt. What the words mean is quoted in
-[Multi-axis controllers](multi-axis-controllers.md), sections 4 and 6.
+for a torch or a laser on a rotator and a tilt. What the words mean is quoted in
+[Multi-axis controllers](multi-axis-controllers.md), sections 2.6, 4 and 6.
 
 A cut is taken as a whole, from the rapids that bring the torch to it to the
 end of the beam. The head turns to it with the beam off. Where an upright cut
@@ -854,6 +989,8 @@ is followed by a tilted one, the rotator turns on the way along the upright cut;
 a head that would have to turn over one place with the beam on is refused, and
 so is any program read back with its beam on in a rapid or while the head turns
 on the spot.
+
+**A plasma torch:**
 
 | | LinuxCNC (`post_linuxcnc_bevel`) | EDGE Connect (`post_edge_connect`) |
 | --- | --- | --- |
@@ -865,6 +1002,10 @@ on the spot.
 | Arcs of a tilted cut | short lines | `G02`/`G03` |
 | Must be declared | the kinematics words, the pivot length and its pin, W at 0, the `G64` blend | which way a positive A leans, the travel C is 0 for, the pivot's place on the beam, the process blocks, the lift after `M08`, how far the nozzle may move along its beam |
 
+An EDGE Connect program has no offsets: it cuts the sheet from where the torch
+stands when it starts, which must be over the setup's `initial_position_mm`. The
+report's premises say so, for the operator's setup sheet.
+
 EDGE Connect moves the head straight down from the pierce height to the cut
 height, so a tilted beam pierced higher than it cuts comes in from the side:
 `pierce_shift_mm` allows it, and that much more belongs in
@@ -874,6 +1015,40 @@ the pivot (the nozzle `cut_height_mm` up the beam from it) the nozzle stays that
 far up the beam, as it is planned; on another head it rises or sinks, up to
 `standoff_tolerance_mm`. The program's points are placed so that the beam's line
 stays the planned one.
+
+**A laser.** Two controls, each with a post and a decoder of its own:
+
+| | LinuxCNC (`post_linuxcnc_laser_bevel`) | SINUMERIK 840D sl (`post_siemens_laser_bevel`, `examples/siemens840d_bevel_laser_post.py`) |
+| --- | --- | --- |
+| Head | `five_axis_kins` | any `Kinematics` with a rotator about machine Z and a tilt square to it, under `TRAORI` with the rotary axes linear |
+| Beam | `M3 S1`, `M5` | `$A_OUT[n]=1`, and `STOPRE` `$A_OUT[n]=0` after the last cut has come to its end |
+| Power, each pass its own | `M68 E Q` before the beam, `M67 E Q` with the move it changes at | `$A_OUTA[m]=<mV>` before the beam, `WHEN TRUE DO $A_OUTA[m]=<mV>` with the move |
+| Path mode | `G64 P Q0` | `G642` with the beam on, `G60` with it off |
+| Assist gas | `gas=("M64 P1", "M65 P1")` or `("M8", "M9")`, opened before the beam and waited for (`gas_flow_s`), shut after it | `gas=("$A_OUT[2]=1", "$A_OUT[2]=0")` or the builder's M codes, likewise |
+| Pierce | `G4 P` with the beam on, at the power the plate is then cut at | `G4 F` |
+| Height | the program's, `cut_height_mm` up the beam at every tilt. With `height_control` the head's follower works on `M62`/`M63` | the same. With `height_control` clearance control along a vertical vector, `CLC(3)`, let go and held by `CLC_GAIN` |
+| Must be declared | `beam_off_when_stopped`, the outputs, the power output's value at full power and its delay (the servo period), the rest as for a torch | `beam_off_when_stopped`, the outputs, `CTOL`, `OTOL` and MD20480, the orientation machine data, `clearance`'s direction axes |
+
+- **A stop inside a cut is the machine's to make safe.** The program fires the beam only with the head standing over
+  the pierce, stops it before every rapid and every turn over one place, and says at its start that it is off, the gas
+  shut and the height follower let go. No word of it acts once the operator, an alarm or an emergency stop holds it
+  inside a cut. LinuxCNC stops the spindle, and so the beam, at an abort, and leaves it on in a pause and with the feed
+  held; a SINUMERIK output keeps its value even at a RESET. So the machine's HAL or PLC has to stop the beam then:
+  `beam_off_when_stopped=True` says that it does, and without it both posts refuse.
+- Which tilt a height sensor reads the sheet at is the head's to say:
+  `height_sensor_max_tilt_deg`. A plan whose `height_control` is on over a
+  steeper cut is refused, and so is one on a machine that declares no sensor.
+- The focus is the head's: it stays where it is from the nozzle, so along the
+  beam, at every tilt. Neither control documents a word for it.
+- The kerf of each pass is the head's at its angle
+  (`LaserHead(leaning_kerfs={30: 0.32})`, [operations](operations.md#plasma-and-laser-bevel-cutting-bevelcut)).
+- The decoder reads the beam, its power, its gas and its path mode from the
+  words alone, and refuses a beam fired without its gas, a power on the way that
+  does not belong to a move, a stop at a block end with the beam on, and a move
+  to the next cut with the height follower still on. The power read at every
+  block is held to the plan's.
+- A hole's later passes over an open kerf (`slug="falls"`) are fired like any
+  other: a laser needs no plate to start on.
 
 ### Writing a post for another control
 
@@ -903,6 +1078,7 @@ them against your machine before use:
 | `lnc_mill_post.py` | LNC milling, LNC-M8000 (A-LNC programming manual V01.02) | [setup notes](lnc-mill-post.md); native G2/G3 in G17/G18/G19 checked against parameter 50048; canned cycles and M29 rigid tapping with the declared parameters |
 | `lnc_x7_post.py` | LNC M5800 on a SYIL X7 (shop layout over `lnc_mill_post.py`) | [setup notes](lnc-x7-post.md); `G00` rapids with a declared linear X/Y rapid premise, `%`/`O`, tool list, `M01`, `G53`/`G28` at the top, modal words; same decoded checks as the reference |
 | `siemens808d_post.py` | SINUMERIK 808D native | [setup notes](siemens808d-post.md); CYCLE84 rigid tapping in both hands with the declared spindle premises |
+| `siemens828d_post.py` | SINUMERIK 828D, 840D sl, ONE, three axes | [setup notes](siemens828d-post.md); the 808D's native subset by these controls' manuals: `RTLION`, each control's own words for the 5th and 6th work offset, `COMPOF` where the control has it, `CYCLE84` with its pitch in millimetres |
 | `siemens808d_iso_post.py` | SINUMERIK 808D ISO mode | [setup notes](siemens808d-iso-post.md); G84/G74 rigid tapping with the declared GUD settings |
 | `centroid_post.py` | Centroid CNC12 mill (Acorn, Oak, ...) | [setup notes](centroid-post.md) |
 | `fanuc_30i_rotary_post.py` | FANUC 30i/31i/32i-B, 0i-F, rotary axes | [setup notes](fanuc-rotary-post.md); explicit positions, `G68.2`+`G53.1`, `G43.4`, `G7.1`, `G12.1` |
@@ -910,12 +1086,14 @@ them against your machine before use:
 | `haas_rotary_post.py` | Haas NGC, rotary axes | [setup notes](haas-rotary-post.md); explicit positions, `G254`, `G268`, `G234`, `G107` |
 | `linuxcnc_rotary_post.py` | LinuxCNC 2.9, rotary axes | [setup notes](linuxcnc-rotary-post.md); explicit positions, tool centre point through switchable kinematics |
 | `centroid_rotary_post.py` | Centroid CNC12 mill, rotary axes | [setup notes](centroid-rotary-post.md); explicit positions, `G43.4` |
-| `bevel_head_post.py` | LinuxCNC 2.9 with `5axiskins`, and Hypertherm EDGE Connect with a tilt-rotator (bevel cutting) | [Bevel heads](#bevel-heads); `M428`, `M3`/`M5`, `G93`; or `M29`, `M90`, `G01 X Y A`, `M07`/`M08` |
+| `bevel_head_post.py` | LinuxCNC 2.9 with `5axiskins` (plasma or laser), and Hypertherm EDGE Connect with a tilt-rotator (bevel cutting) | [Bevel heads](#bevel-heads); `M428`, `M3`/`M5`, `G93`, for a laser `M67`/`M68` and its gas; or `M29`, `M90`, `G01 X Y A`, `M07`/`M08` |
+| `siemens840d_bevel_laser_post.py` | SINUMERIK 840D sl, a laser on a turning and tilting head (bevel cutting) | [Bevel heads](#bevel-heads); `TRAORI`, `$A_OUT`/`$A_OUTA`, `G642`, `CLC(3)` |
 | `qtplasmac_post.py` | LinuxCNC 2.9 QtPlasmaC (plasma) | [setup notes](qtplasmac-post.md) |
 | `centroid_plasma_post.py` | Centroid CNC12 plasma (Acorn THC) | [setup notes](centroid-plasma-post.md) |
 | `wincnc_plasma_post.py` | WinCNC 3.x plasma (WinCNC THC) | [setup notes](wincnc-plasma-post.md) |
 | `centroid_lathe_post.py` | Centroid CNC12 lathe (diameter X, T0101, G96/G50, G99, G32) | [setup notes](centroid-lathe-post.md) |
 | `fanuc_lathe_post.py` | FANUC lathe, G-code system A (%, O number, decimal points, T0101, G50/G96, G99, G32) | [setup notes](fanuc-lathe-post.md) |
+| `haas_lathe_post.py` | Haas lathe, Next Generation Control (%, O number, decimal points, T0101, G50/G96, G99, G32, G61) | [setup notes](haas-lathe-post.md) |
 
 Add `examples` to `PYTHONPATH`, or copy the file next to your code. The
 controller examples write curves as checked line segments by default.

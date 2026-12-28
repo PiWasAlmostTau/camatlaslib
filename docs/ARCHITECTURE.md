@@ -172,8 +172,25 @@ can say clear, violation or uncertain honestly.
   where no other surface lies between the grid's bottom plane and that height
   and facets on that plane close the column from below. Undercuts and voids
   become possible material. `Stock::finished_mesh` returns the closed mesh of
-  each cell's upper bound, without T-junctions, which reads back on the same
-  grid as the same bounds; it is approximate (`HEIGHT_FIELD_APPROXIMATION`).
+  each cell's upper bound, without T-junctions, and beside it the closed mesh of
+  each cell's lower bound (`StockMesh::with_certain`): together they read back
+  on the same grid as the same bounds. One mesh alone can't: the upper bounds'
+  mesh, taken for the stock itself, made material an earlier setup may have cut
+  certain in the next. A later setup's cell takes its upper bound from the first
+  and its lower bound from the second. A cut face is known to the sweep's guard
+  on each side, so on a stock standing on one the certain solid starts a hair
+  over the possible one's bottom; `within_mm` says how much, and a certain column
+  starting within it counts as starting on the bottom plane. That holds for a gap
+  no wider than the coarsest sweep's two guards (0.2 mm): a wider one may be air,
+  and a height field could never show it again, so a looser `within_mm` claims
+  nothing over a gap. Only that plane is read so, never a height; and the certain
+  solid a run gives back starts that much over the bottom, so turning the stock
+  again never claims the hair as a height. The mesh is approximate
+  (`HEIGHT_FIELD_APPROXIMATION`). Cells of one height beside each other in a row
+  are one face of at most 64 cells, so flat stock is a small mesh. A finely
+  finished side is some 250 bytes a cell for each solid; a manifest carries both
+  packed (base64 of their little-endian bytes, some 0.7 kB a cell together), and
+  making or packing one is checked against the memory there is.
   Beside the cells, a natively committed flat cut leaves a record of the
   column it emptied (path, cutter radius, floor). Whole cells cannot show
   that a tool body as wide as the cutter fits where the cutter has been, so
@@ -601,6 +618,13 @@ none (its columns reach its box's faces).
   against actual decoded output and native stock replay. Export requires it,
   or explicit `unchecked_machine` acceptance. See [machine coverage](machine.md)
   for the exact physical-input contract and unsupported paths.
+- A clear program is not yet clear for the next part: it is run again with the
+  axes where it ended and a new blank on the table. `src/second_run.rs` reads
+  the opening blocks out of the checked records and works out where they lead
+  from there; `machine::Session::run_again` follows them on a declared machine,
+  `second_run::Unmodelled` without one. Both take the axes a block moves from
+  its words, not from the plan: an axis whose word the post left out stays where
+  the last run ended.
 
 - Some arcs cannot be written with equal start and end radii at 3 decimals; see
   `docs/posts.md` and issue #58.

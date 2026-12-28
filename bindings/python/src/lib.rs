@@ -877,23 +877,36 @@ fn stock_mesh_check(vertices: &[u8], indices: &[u8]) -> PyResult<([f64; 3], [f64
     let [lo, hi] = mesh.bounds();
     Ok((lo, hi, mesh.volume_mm3()))
 }
-/// The closed mesh of a height buffer's upper bounds on the grid given as
-/// JSON: vertex bytes, index bytes, bounds, enclosed volume and what the
-/// mesh approximates.
-#[pyfunction]
-#[allow(clippy::type_complexity)]
-fn stock_mesh<'py>(
-    py: Python<'py>,
-    heights: &Bound<'py, PyAny>,
-    grid_json: &str,
-) -> PyResult<(
+/// A checked stock mesh: vertex bytes, index bytes, bounds and enclosed volume.
+type MeshParts<'py> = (
     Bound<'py, PyBytes>,
     Bound<'py, PyBytes>,
     [f64; 3],
     [f64; 3],
     f64,
-    &'static str,
-)> {
+);
+fn mesh_parts<'py>(py: Python<'py>, mesh: &camlib::stock_mesh::StockMesh) -> MeshParts<'py> {
+    let (vertices, indices) = camlib::stock_mesh::mesh_to_bytes(mesh);
+    let [lo, hi] = mesh.bounds();
+    (
+        PyBytes::new(py, &vertices),
+        PyBytes::new(py, &indices),
+        lo,
+        hi,
+        mesh.volume_mm3(),
+    )
+}
+/// The closed mesh of a height buffer's upper bounds on the grid given as
+/// JSON, that of its lower bounds (None when nothing is certain), and what the
+/// first approximates. `within_mm`: how closely the stock's bottom and a cut
+/// face are known.
+#[pyfunction]
+fn stock_mesh<'py>(
+    py: Python<'py>,
+    heights: &Bound<'py, PyAny>,
+    grid_json: &str,
+    within_mm: [f64; 2],
+) -> PyResult<(MeshParts<'py>, Option<MeshParts<'py>>, &'static str)> {
     let lease = PyBuffer::<f64>::get(heights)?;
     if lease.dimensions() != 1 {
         return Err(PyValueError::new_err(
@@ -903,16 +916,12 @@ fn stock_mesh<'py>(
     let cells = lease
         .as_slice(py)
         .ok_or_else(|| PyValueError::new_err("height buffer must be contiguous f64"))?;
-    let mesh = camlib::stock_mesh::buffer_mesh(&Readable(cells), grid_json, &|| false)
+    let mesh = camlib::stock_mesh::buffer_mesh(&Readable(cells), grid_json, within_mm, &|| false)
         .map_err(PyValueError::new_err)?;
-    let (vertices, indices) = camlib::stock_mesh::mesh_to_bytes(&mesh);
-    let [lo, hi] = mesh.bounds();
+    let certain = mesh.certain().and_then(|(solid, _)| solid);
     Ok((
-        PyBytes::new(py, &vertices),
-        PyBytes::new(py, &indices),
-        lo,
-        hi,
-        mesh.volume_mm3(),
+        mesh_parts(py, &mesh),
+        certain.map(|solid| mesh_parts(py, &solid)),
         camlib::stock_mesh::HEIGHT_FIELD_APPROXIMATION,
     ))
 }
@@ -3494,6 +3503,14 @@ impl MachineCrashSession {
             failed: false,
         })
     }
+    /// The avoid areas (JSON) of the program's first operation
+    /// (`camlib::machine::Session::keep_off`).
+    fn keep_off(&mut self, areas: &str) -> PyResult<()> {
+        let areas = serde_json::from_str(areas)
+            .map_err(|e| PyValueError::new_err(format!("avoid areas: {e}")))?;
+        self.inner.keep_off(areas);
+        Ok(())
+    }
     /// The program goes on in the job's next setup, whose stock `manifest`
     /// has (`camlib::machine::Session::next_setup`).
     #[pyo3(signature=(manifest, cancel=None))]
@@ -3565,6 +3582,68 @@ impl MachineCrashSession {
             serde_json::to_string(report).map_err(|e| e.to_string())
         })
         .map_err(PyValueError::new_err)
+    }
+}
+
+/// A posted program run again for the next part, on a machine without a crash
+/// model (`camlib::second_run::Unmodelled`).
+#[pyclass]
+struct SecondRun {
+    inner: Option<camlib::second_run::Unmodelled>,
+}
+#[pymethods]
+impl SecondRun {
+    /// `manifest` is the posted run's, `avoid` its first operation's avoid
+    /// areas (JSON).
+    #[new]
+    fn new(py: Python<'_>, definition: &str, manifest: &str, avoid: &str) -> PyResult<Self> {
+        if manifest.len() > MACHINE_MANIFEST_LIMIT {
+            return Err(PyValueError::new_err("machine check input byte cap"));
+        }
+        let inner = py
+            .detach(|| {
+                let definition = serde_json::from_str(definition)
+                    .map_err(|e| format!("machine post definition: {e}"))?;
+                let manifest = serde_json::from_str(manifest)
+                    .map_err(|e| format!("machine stock manifest: {e}"))?;
+                let avoid = serde_json::from_str(avoid).map_err(|e| format!("avoid areas: {e}"))?;
+                Ok::<_, String>(camlib::second_run::Unmodelled::new(
+                    &definition,
+                    manifest,
+                    avoid,
+                ))
+            })
+            .map_err(PyValueError::new_err)?;
+        Ok(Self { inner: Some(inner) })
+    }
+    /// Whether the program is one to follow.
+    fn follows(&self) -> bool {
+        self.inner.as_ref().is_some_and(|run| run.follows())
+    }
+    /// The next checked chunk. True once only the program's end is still to
+    /// be given: the last chunk with a move or a tool change.
+    fn push(&mut self, py: Python<'_>, chunk: &str) -> PyResult<bool> {
+        let run = (self.inner.as_mut())
+            .ok_or_else(|| PyValueError::new_err("the second run is finished"))?;
+        py.detach(|| {
+            let chunk: MachineDecodedChunk =
+                serde_json::from_str(chunk).map_err(|e| e.to_string())?;
+            Ok::<_, String>(run.take(&chunk.lines, &chunk.checked))
+        })
+        .map_err(PyValueError::new_err)
+    }
+    /// What it meets, as the machine check's findings (JSON).
+    #[pyo3(signature=(cancel=None))]
+    fn finish(
+        &mut self,
+        py: Python<'_>,
+        cancel: Option<PyRef<'_, PostCancellation>>,
+    ) -> PyResult<String> {
+        let run = (self.inner.take())
+            .ok_or_else(|| PyValueError::new_err("the second run is finished"))?;
+        let flag = cancel.map(|c| c.flag.clone()).unwrap_or_default();
+        let findings = py.detach(|| run.findings(&*flag));
+        serde_json::to_string(&findings).map_err(|e| PyValueError::new_err(e.to_string()))
     }
 }
 
@@ -3701,6 +3780,7 @@ fn check_before_planning(
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<RegionSession>()?;
     module.add_class::<MachineCrashSession>()?;
+    module.add_class::<SecondRun>()?;
     module.add_class::<TurnReceiver>()?;
     module.add_class::<DexelReceiver>()?;
     module.add_class::<DexelView>()?;

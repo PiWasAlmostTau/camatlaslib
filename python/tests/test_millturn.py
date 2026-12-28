@@ -9,6 +9,7 @@ import itertools
 import math
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 import camlib
@@ -414,6 +415,43 @@ class MillTurnTest(unittest.TestCase):
         refused(plan, haas(), "interpolation", interpolate=without("G112"))
         refused(plan, haas(), "interpolation", interpolate=without("G113"))
 
+    def test_every_program_says_its_path_mode_and_is_refused_without_it(self):
+        # A Haas rounds a corner by up to Setting 85 without G61 (96-8910 rev. T, p. 328 and 452), and LinuxCNC blends
+        # in G64: the path that was checked is the programmed one.
+        def moves(line):
+            return line.split()[0] in ("G0", "G1", "G2", "G3", "G32", "G33", "G33.1", "G95", "G195")
+
+        face, rough, finish = turned()
+        drilled = hole("cross-hole", "cross", ((0, -10),), -12, Radial((0,)))
+        on = axes(**HAAS_AXES)
+        square = [[(-5, -5), (5, -5), (5, 5), (-5, 5), (-5, -5)]]
+        polar = trace("square", "face", square, 0, -1, 3, Face(path="polar"))
+        for machine, plan, times in (
+            (haas(), job(*turned(), drilled, polar, on=on).plan(), 1),
+            # Said again after the configuration's own blocks, which may leave another mode behind.
+            (linuxcnc(), job(face, rough, drilled, finish).plan(), 3),
+        ):
+            with self.subTest(machine.name):
+                lines = plan.post(machine).text.splitlines()
+                self.assertEqual(lines.count("G61"), times)
+                self.assertFalse(any("G64" in line.split() for line in lines))
+                self.assertLess(lines.index("G61"), next(i for i, line in enumerate(lines) if moves(line)))
+                for i in (i for i, line in enumerate(lines) if line in ("M428", "M429")):
+                    self.assertEqual(lines[i + 1], "G61")
+                # Without one of them, or with the blending mode in its place, the program is not read.
+                for n in range(times):
+                    at = [i for i, line in enumerate(lines) if line == "G61"][n]
+                    for text in ([], ["G64"]):
+                        decoder = machine.decoder(machine, (40, 0, 20))
+                        with self.assertRaisesRegex(ValueError, "moves without G61|G64"):
+                            for line in [*lines[:at], *text, *lines[at + 1 :]]:
+                                decoder.read(line)
+                # As posted it is, line by line.
+                decoder = machine.decoder(machine, (40, 0, 20))
+                for line in lines:
+                    decoder.read(line)
+                self.assertTrue(decoder.ended)
+
     def test_a_line_on_the_face_by_c_and_x_is_on_the_line(self):
         line = trace("line", "face", [[(-9, 5), (11, 5)]], 0, -1, 3, Face((30,), path="joints"))
         plan = job(*turned(), line).plan()
@@ -579,6 +617,28 @@ class MillTurnTest(unittest.TestCase):
         line = trace("line", "face", [[(-4, 0), (4, 0)]], 0, -1, 3, Face())
         with self.assertRaisesRegex(ValueError, "the tailstock"):
             job(*turned(), line, on=axes(bodies=(centre,))).plan()
+
+    def test_a_haas_speed_above_an_earlier_g50_lifts_it_first(self):
+        # "The control will not allow the spindle to exceed the S address value" of the last G50, G96 or not
+        # (96-8910 rev. T, p. 326): a drill after a cut held to 1500 rpm would run at 1500.
+        post = object.__new__(HAAS.HaasMillTurnPost)
+        post.machine = SimpleNamespace(max_spindle_rpm=4000, output_units="mm")
+        post.limit_rpm, post.surface = None, False
+        steady = dict(direction="cw", rpm=1200)
+        self.assertEqual(post.on_spindle(steady), ["G97 S1200 M3"])
+        cut = dict(m_min=200, max_rpm=1500, direction="cw")
+        self.assertEqual(post.on_surface_speed(cut), ["G50 S1500", "G96 S200 M3"])
+        self.assertEqual(post.on_spindle(dict(steady, rpm=2400)), ["G97", "G50 S4000", "G97 S2400 M3"])
+        self.assertEqual(post.on_spindle(dict(steady, rpm=3000)), ["G97 S3000 M3"])
+        self.assertEqual(post.on_surface_speed(cut), ["G50 S1500", "G96 S200 M3"])
+        self.assertEqual(post.on_spindle(steady), ["G97 S1200 M3"])
+        # Read back, a program that leaves the limit in force is refused.
+        decoder = object.__new__(HAAS.HaasMillTurnDecoder)
+        decoder.machine = SimpleNamespace(c_axis_codes=("M154", "M155"), output_units="mm")
+        decoder.css, decoder.css_limit, decoder.c_axis = None, 1500.0, False
+        self.assertEqual(decoder.spindle(["G97", "M3"], {"S": 1200.0}, None)[0]["rpm"], 1200)
+        with self.assertRaisesRegex(ValueError, "held to the last G50 S .1500.: S2400 is above it"):
+            decoder.spindle(["G97", "M3"], {"S": 2400.0}, None)
 
     def test_a_haas_lathe_refuses_what_its_manual_rules_out(self):
         on = axes(**HAAS_AXES)
@@ -870,6 +930,8 @@ class MillTurnTest(unittest.TestCase):
         text = plan.post(linuxcnc()).text
         lines = text.splitlines()
         self.assertEqual(lines[lines.index("G43 H5") + 1], "G0 X80 Z20")
+        # The first tool too: run again, the change finds the turret with the last tool's tip at the start.
+        self.assertEqual(lines[lines.index("G43 H1") + 1], "G0 X80 Z20")
         base = LINUXCNC.LinuxCNCMillTurnPost
 
         class Wrong(base):
