@@ -1,0 +1,53 @@
+# This fork
+
+A fork of [stevecad/camlib](https://github.com/stevecad/camlib) (MIT; its licence and notices are kept as they are)
+that Pocket Atlas builds from. Bugs met there are fixed here. The Python package and its imports are still `camlib`.
+
+This repository is public. Every test and reproduction in it is a made-up shape. No part, name, size or file from
+anywhere else goes in.
+
+## Branches
+
+| Branch | What |
+|---|---|
+| `main` | the original's `main`, unchanged. Nothing is committed here |
+| `atlas` | the original plus our fixes. Atlas pins a commit of this branch |
+| `fix/<name>` | one subject, from the original's `main`, so that it can be read, dropped or offered upstream alone |
+
+`atlas` is never force-pushed: a commit Atlas pins must stay reachable.
+
+## Staying current
+
+About once a week, or when the original fixes something Atlas needs:
+
+1. Bring `main` up to the original (`upstream` is stevecad/camlib: git fetch upstream && git push origin upstream/main:main`).
+2. Merge `main` into `atlas`. Where the original has fixed one of the bugs below its own way, take theirs and
+   delete ours, here and in the list.
+3. Run the engine tests, the Python tests and the benchmark comparison (AGENTS.md has the commands).
+4. Move Atlas's pin only after Atlas's own tests and test parts pass on the new commit.
+
+A change here follows the original's AGENTS.md: a test that fails without it, no weakened check, no silent fallback.
+No issue or pull request is opened on the original unless the fork's owner asks.
+
+## Our changes
+
+All on `fix/steering-grid-standing-stock`:
+
+| What was wrong | What changed |
+|---|---|
+| adaptive roughing of a small leftover on a large part was refused for memory, or slow | a large steering grid covers only the box of the stock that still stands |
+| "this is a planner defect" for a pass round an outside corner | the planner keeps off a corner as far as its own exact check asks |
+
+## Known and not fixed yet
+
+Worst first, as Atlas meets them:
+
+1. Rest roughing with a small cutter whose leftovers are spread over a large part still needs the large grid. One
+   uncertain cell far from the rest is enough.
+2. Swarf on a single curved face, five-axis undercut finishing, and long paths of small cutters take minutes.
+3. Heights are checked against the top of the stock block, not against what still stands.
+4. `Roughing`, `Pocket` and `Contour` take no bull nose cutter, `Facing` no corner radius.
+5. `Waterline` with `slope_from_deg` leaves gaps along a vertical wall; two refusals on other shapes.
+6. `Scallop` can take minutes. A panic was seen once and has not been reproduced.
+7. `Pocket` fails to offset some valid outlines.
+8. `Trace` lifts to the top between levels in the same place.
