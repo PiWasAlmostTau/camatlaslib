@@ -2679,11 +2679,12 @@ fn fit_strokes(pts: &[Point], tol: f64, max_radius: f64, tangent: Option<Point>)
     out
 }
 
-/// `fit_strokes`, with every fitted arc that `fits` rejects replaced by the
-/// polyline of the points it stood for. The fit only checks the points: an
+/// `fit_strokes`, with every fitted arc, and every line fitted through more
+/// than its two ends, that `fits` rejects replaced by the polyline of the
+/// points it stood for. The fit only checks the points: an
 /// arc through points far apart on a tight turn bows out between them and can
 /// come closer to the region than the points do, while the points' own lines
-/// stay as close as the points. Returns the strokes and how many arcs were
+/// stay as close as the points. Returns the strokes and how many were
 /// replaced; the caller still certifies every stroke.
 fn fit_certifiable(
     pts: &[Point],
@@ -2699,7 +2700,7 @@ fn fit_certifiable(
         // Strokes run between consecutive input points, in order.
         let from = at + pts[at..].iter().position(|&p| p == s.a).unwrap_or(0);
         at = from + pts[from..].iter().position(|&p| p == s.b).unwrap_or(0);
-        if s.arc.is_some() && !fits(s) {
+        if (s.arc.is_some() || at > from + 1) && !fits(s) {
             refitted += 1;
             out.extend(
                 pts[from..=at]
@@ -2834,6 +2835,10 @@ fn stroke_part(s: Stroke, f0: f64, f1: f64) -> Stroke {
 
 /// Line/arc fit tolerance as a fraction of the steering grid cell.
 const FIT_FRACTION: f64 = 0.25;
+/// Where the region's boundary turns by more than this (radians, 5 degrees) it
+/// has a corner (`keep_off_corners`). A smaller turn brings the wall nearer by
+/// under a tenth of a cell, which the clearance beside a straight wall holds.
+const CORNER_TURN: f64 = PI / 36.;
 /// The share of a contact angle read off the grid (`rim_contact`) that a pass is
 /// steered by: the reading runs over the exact angle, by measurement on the
 /// benchmark's pockets, where this share holds the passes nearest the limit. An
@@ -3807,6 +3812,62 @@ impl EngagementFrontPlan {
             + FIT_FRACTION * c
     }
 
+    /// Take back the allowed centres too near a corner of the region.
+    ///
+    /// `grid_clearance` measures to the nearest cell centre outside the
+    /// region, and allows for the wall being up to a whole cell nearer than
+    /// that centre, as beside a straight wall. A corner of the part that
+    /// points into the region can be 1.4 cells nearer: it reaches past the
+    /// last outside centre along both axes at once. A pass round it then ran
+    /// up to a quarter of a cell inside what the exact region check asks,
+    /// and the level was refused for a stroke it had planned itself.
+    ///
+    /// So an allowed centre is as far from every corner as the straight case
+    /// keeps it from a wall. That changes nothing beside straight walls or
+    /// round gentle curves, nor in the corners of a pocket, whose walls keep
+    /// a centre farther off.
+    fn keep_off_corners(
+        &self,
+        g: &Grid,
+        edges: &[(Point, Point)],
+        allowed: &mut [bool],
+        cancel: &impl CancelSignal,
+    ) -> Result<(), String> {
+        let off = self.grid_clearance(g.c) - g.c;
+        for (i, &(a, b)) in edges.iter().enumerate() {
+            if i.is_multiple_of(256) && cancel.is_cancelled() {
+                return Err("engagement_front planning cancelled".into());
+            }
+            // The next edge of the same ring; a ring's first corner is met
+            // by its last edge, which ends where the ring starts.
+            let next = match edges.get(i + 1) {
+                Some(&(from, to)) if from == b => Some((from, to)),
+                _ => edges[..=i].iter().rev().find(|e| e.0 == b).copied(),
+            };
+            let turn = next.map_or(PI, |(from, to)| {
+                let (u, v) = (
+                    [b[0] - a[0], b[1] - a[1]],
+                    [to[0] - from[0], to[1] - from[1]],
+                );
+                metallic::atan2(u[0] * v[1] - u[1] * v[0], u[0] * v[0] + u[1] * v[1]).abs()
+            });
+            if turn > CORNER_TURN
+                && let Some((low, high)) = g.disk_box(b, off)
+            {
+                for j in low[1]..=high[1] {
+                    for i in low[0]..=high[0] {
+                        let k = g.idx(i, j);
+                        let p = g.center(k);
+                        if metallic::hypot(p[0] - b[0], p[1] - b[1]) < off {
+                            allowed[k] = false;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// How far the band along the walls that is left to the wall pass reaches
     /// beyond what the steering grid keeps the passes off a wall (mm).
     /// `None`: this level has no wall pass round its whole boundary, or no
@@ -3937,21 +3998,21 @@ impl EngagementFrontPlan {
             }
         };
         let too_near = cells2_where(g.c, need, |d| ((d as f32) as f64) < need);
-        let allowed: Vec<bool> = grown(&outside, too_near, cancel)?
+        let mut allowed: Vec<bool> = grown(&outside, too_near, cancel)?
             .iter()
             .map(|b| !b)
             .collect();
+        #[cfg(test)]
+        {
+            let room = edt(&g, &outside, &NeverCancelled).expect("uncancelled");
+            let by_distance: Vec<bool> = room.iter().map(|&d| (d as f32) as f64 >= need).collect();
+            assert!(allowed == by_distance, "allowed centres");
+        }
+        self.keep_off_corners(&g, &edges, &mut allowed, cancel)?;
         let reach_limit = self.r - 0.5 * g.c;
         let reachable = grown(&allowed, cells2_within(g.c, reach_limit, true), cancel)?;
         #[cfg(test)]
         {
-            let room: Vec<f32> = edt(&g, &outside, &NeverCancelled)
-                .expect("uncancelled")
-                .into_iter()
-                .map(|d| d as f32)
-                .collect();
-            let by_distance: Vec<bool> = room.iter().map(|&d| d as f64 >= need).collect();
-            assert!(allowed == by_distance, "allowed centres");
             let by_distance: Vec<bool> = edt(&g, &allowed, &NeverCancelled)
                 .expect("uncancelled")
                 .iter()
@@ -11519,6 +11580,59 @@ mod tests {
         let error =
             crate::resources::with_memory_budget(1 << 20, || whole.grid_for(&stock)).unwrap_err();
         assert!(error.contains("CAMLIB_MEMORY_BUDGET_BYTES"), "{error}");
+    }
+
+    #[test]
+    fn a_line_between_allowed_places_round_a_corner_passes_the_region_check() {
+        // A block's corner points into the region at (12, 12), moved by
+        // fractions of a steering cell. Past half a cell both ways, the
+        // nearest cell centres in the block are farthest from its corner.
+        let mut lines = 0;
+        for shift in [[0., 0.], [0.3, 0.3], [0.52, 0.52], [0.6, 0.6], [0.55, 0.1]] {
+            let probe = bounded_grid_plan(25., None);
+            let g = { probe.0 }.grid_for(&probe.1).unwrap();
+            let at = |v: f64, f: f64, o: f64| o + (((v - o) / g.c).floor() + f) * g.c;
+            let (x, y) = (at(12., shift[0], g.x0), at(12., shift[1], g.y0));
+            let vertices = serde_json::json!([
+                [0., 0., 0.],
+                [25., 0., 0.],
+                [25., y, 0.],
+                [x, y, 0.],
+                [x, 25., 0.],
+                [0., 25., 0.]
+            ]);
+            let (mut plan, stock) = bounded_grid_plan(25., Some(vertices));
+            plan.build_layer(&stock, &NeverCancelled).unwrap();
+            let layer = plan.layer.as_ref().unwrap();
+            // Places in the allowed cells round the corner, each as near to
+            // it as its cell reaches, and lines a few cells long between them.
+            let corner = [x, y];
+            let steps = 400;
+            let mut round = vec![];
+            for i in 0..=steps {
+                let angle = PI + 0.5 * PI * i as f64 / steps as f64;
+                let u = [angle.cos(), angle.sin()];
+                let mut d = plan.r;
+                while !layer.allowed_at([corner[0] + d * u[0], corner[1] + d * u[1]]) {
+                    d += 0.01 * g.c;
+                }
+                round.push([corner[0] + d * u[0], corner[1] + d * u[1]]);
+            }
+            for (i, &a) in round.iter().enumerate() {
+                for &b in &round[i + 1..] {
+                    if metallic::hypot(b[0] - a[0], b[1] - a[1]) > 2. * g.c {
+                        break;
+                    }
+                    lines += 1;
+                    assert!(
+                        plan.guides
+                            .stroke_geometry_fits_radius(Stroke::line(a, b), plan.r),
+                        "corner {shift:?}: {a:?} to {b:?}"
+                    );
+                }
+            }
+        }
+        assert!(lines > 1000);
     }
 
     #[test]

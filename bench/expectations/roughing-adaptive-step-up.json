@@ -2,10 +2,10 @@
   "name": "roughing-adaptive-step-up",
   "operations": {
     "rough": {
-      "air_cut_mm": 3054.9,
-      "cut_mm": 14961.992,
-      "cycle_seconds_exact_stop": 1637.289,
-      "cycle_seconds_tangent": 1580.91,
+      "air_cut_mm": 3054.719,
+      "cut_mm": 14961.811,
+      "cycle_seconds_exact_stop": 1637.286,
+      "cycle_seconds_tangent": 1580.872,
       "engagement": {
         "corners_by_kind": {
           "cut>cut": {
@@ -16,7 +16,7 @@
           },
           "cut>link": {
             "20-60": 20,
-            "5-20": 42,
+            "5-20": 41,
             "60-100": 0,
             "over 100": 73
           },
@@ -27,9 +27,9 @@
             "over 100": 0
           },
           "link>cut": {
-            "20-60": 56,
+            "20-60": 54,
             "5-20": 0,
-            "60-100": 12,
+            "60-100": 13,
             "over 100": 66
           },
           "link>lead": {
@@ -45,12 +45,12 @@
             "over 100": 0
           }
         },
-        "corners_over_5": 382,
-        "cut_mm": 14108.634,
+        "corners_over_5": 380,
+        "cut_mm": 14108.728,
         "entry_feed_mean_deg": 67.76,
         "entry_feed_mm": 26.596,
         "limit_deg": 41.41,
-        "link_mm": 567.982,
+        "link_mm": 567.707,
         "link_none_share": 0.6377,
         "max_deg": 41.5,
         "mean_deg": 37.87,
@@ -60,8 +60,8 @@
         "under_20_share": 0.0485,
         "within_10_share": 0.8991
       },
-      "link_mm": 567.982,
-      "moves": 7307,
+      "link_mm": 567.707,
+      "moves": 7309,
       "plunges": 15,
       "rapid_mm": 238.896,
       "removed_mm3": 5891.281,
@@ -69,8 +69,8 @@
     }
   },
   "toolpath": {
-    "cycle_seconds_exact_stop": 1637.289,
-    "cycle_seconds_tangent": 1580.91,
+    "cycle_seconds_exact_stop": 1637.286,
+    "cycle_seconds_tangent": 1580.872,
     "material": {
       "leftover_mm3": [
         903.349,
@@ -81,8 +81,8 @@
         138.595
       ]
     },
-    "moves": 7307,
+    "moves": 7309,
     "post_error": null,
-    "posted_blocks": 7330
+    "posted_blocks": 7332
   }
 }
