@@ -906,8 +906,8 @@ pub struct EngagementFrontReport {
     #[serde(skip_serializing_if = "is_zero_f64")]
     pub confined_stroke_mm: f64,
     /// Largest contact bound proven for a confined stroke. `360` is the
-    /// sentinel for one whose bound even the half-circle query did not
-    /// prove — such a stroke is refused, never entered (#309).
+    /// sentinel for one with no bound even within the half circle — such a
+    /// stroke is refused, never entered (#309).
     #[serde(skip_serializing_if = "is_zero_f64")]
     pub confined_max_engagement_deg: f64,
     /// Largest radial width the steering grid predicted for a planned step.
@@ -3022,10 +3022,12 @@ enum Confine {
     /// the cutter beyond what a cutting stroke may take, the documented
     /// confined case (an entry move at the entry feed).
     Entry(f64),
-    /// Even the wider query stopped without a bound: nothing establishes a
+    /// Even the wider query stopped without a bound, and the stroke has no
+    /// half turn to fall back on (`leading_half_deg`): nothing establishes a
     /// contact angle, so nothing authorizes cutting the stroke or entering
     /// it as entry motion, whatever stopped the query. The stroke stays as
-    /// it was queued and the level is refused (#309).
+    /// it was queued and the level is refused (#309). No level line or arc
+    /// comes to this; it is kept for any stroke that would.
     Unproven,
 }
 
@@ -3144,9 +3146,8 @@ pub(crate) struct EngagementFrontPlan {
     ramp_slots: Vec<(Point, Point)>,
     /// Proofs of the strokes queued for the pass being planned.
     proof_memo: ProofMemo,
-    /// A stroke the confined retry left unresolved: the wider query stopped
-    /// on `Work` or `Depth`, so nothing authorizes entry motion and the
-    /// level refuses (#309). `prove` sets this and leaves the stroke as it
+    /// A stroke the confined retry left without any bound, so nothing
+    /// authorizes entry motion and the level refuses (#309). `prove` sets this and leaves the stroke as it
     /// was queued; the confined callers read it and refuse, naming both
     /// queries' reasons and the proof's counters.
     unresolved: Option<UnresolvedStroke>,
@@ -7022,8 +7023,8 @@ impl EngagementFrontPlan {
     /// `confined`, an unproven stroke whose bound the wider query proves
     /// past the limit becomes an entry move at the entry feed (see
     /// `EngagementFrontReport::confined_strokes`) and nothing is returned;
-    /// one whose wider query remains unresolved (`Work`, `Depth` or
-    /// `Resolution`) is left as it was queued, recorded in `unresolved`, and
+    /// one that has no bound from the wider query or from
+    /// `leading_half_deg` is left as it was queued, recorded in `unresolved`, and
     /// the caller refuses (`unresolved_refusal`). Strokes before
     /// `unproven_from` were proven by an earlier call and are premises only.
     fn prove(
@@ -7188,6 +7189,22 @@ impl EngagementFrontPlan {
                             EngagementOptions::default(),
                             cancel,
                         )?;
+                        // An arc in solid material takes half a turn, which the
+                        // query's unions miss by a hair.
+                        let bound = match crate::engagement::leading_half_deg(&motion) {
+                            Some(half)
+                                if bound.status == EngagementStatus::Unresolved
+                                    && half <= corner_limit =>
+                            {
+                                EngagementReport {
+                                    status: EngagementStatus::Bounded,
+                                    upper_angle_deg: half,
+                                    reason: None,
+                                    ..bound
+                                }
+                            }
+                            _ => bound,
+                        };
                         #[cfg(test)]
                         let bound = if let Some((_, reason)) = tests::review_reasons(&motion) {
                             tests::forced_report_over(reason, bound)
@@ -7228,8 +7245,8 @@ impl EngagementFrontPlan {
                                 self.report.confined_max_engagement_deg.max(angle);
                         }
                         Confine::Unproven => {
-                            // Even the wider query stopped without a bound:
-                            // nothing establishes a contact angle, so
+                            // Neither the wider query nor the half turn of a
+                            // level stroke gives a bound: nothing establishes a contact angle, so
                             // nothing authorizes cutting the stroke or
                             // entering it as entry motion, whatever stopped
                             // the query (#309). The stroke stays as it was
@@ -10933,6 +10950,77 @@ mod tests {
         force(None);
         assert!(result.unwrap().is_none());
         plan
+    }
+
+    /// A curved stroke through solid material has the whole leading half of
+    /// the cutter in contact. The query's unions come out a hair over that
+    /// half turn, so the stroke used to be left without any bound and the
+    /// level was refused; the half turn bounds every flat stroke, and the
+    /// stroke is entry motion as a straight one is.
+    #[test]
+    fn a_curved_stroke_through_solid_material_is_confined_not_refused() {
+        let (plan, result) = arc_in_solid(None);
+        assert!(result.is_none());
+        assert!(plan.unresolved.is_none(), "{:?}", plan.report.diagnostics);
+        assert_eq!(plan.pending[0].1, MoveKind::Lead);
+        assert_eq!(plan.pending[0].2, Some(plan.op.plunge_mm_min));
+        assert_eq!(plan.report.confined_strokes, 1);
+        assert_eq!(plan.report.confined_max_engagement_deg, 180.);
+    }
+
+    /// The half turn is no way round a cap on the contact in corners: the
+    /// same stroke is refused and stays as it was queued.
+    #[test]
+    fn a_curved_stroke_through_solid_material_is_refused_by_a_corner_cap() {
+        let (plan, result) = arc_in_solid(Some(170.));
+        let (_, why) = result.expect("a refusal");
+        assert!(why.contains("max_corner_engagement_deg"), "{why}");
+        assert!(plan.corner_cap_refused);
+        assert_eq!(plan.pending[0].1, MoveKind::Cut);
+        assert_eq!(plan.report.confined_strokes, 0);
+    }
+
+    /// The adaptive-pocket fixture with a quarter arc queued through
+    /// untouched stock, and the confined proof's answer.
+    fn arc_in_solid(cap: Option<f64>) -> (EngagementFrontPlan, Option<(Point, String)>) {
+        let mut m: crate::stream::StreamManifest = serde_json::from_str(include_str!(
+            "../../fixtures/operations/adaptive-pocket.json"
+        ))
+        .unwrap();
+        let crate::pocket::Operation::AdaptivePocket(mut op) = m.operations.remove(0) else {
+            panic!("fixture");
+        };
+        op.pocket.entry = Some(
+            serde_json::from_value(serde_json::json!({
+                "kind": "stock_edge_or_helix", "angle_rad": 0.05235987755982989
+            }))
+            .unwrap(),
+        );
+        let stock = Stock::new(m.stock.height().unwrap().clone()).unwrap();
+        let mut plan = EngagementFrontPlan::prepare(
+            op.pocket,
+            &m.tools[0],
+            stock.spec(),
+            m.initial_position_mm,
+            0.5,
+            true,
+            &NeverCancelled,
+        )
+        .unwrap();
+        plan.queue(
+            Curve::Arc {
+                start: [10., 6., 8.],
+                end: [6., 10., 8.],
+                center: [6., 6., 8.],
+                plane: crate::motion::Plane::Xy,
+                sweep_rad: std::f64::consts::FRAC_PI_2,
+            },
+            MoveKind::Cut,
+            None,
+        );
+        plan.max_corner_engagement_deg = cap;
+        let result = plan.prove(&stock, 0, 0, true, &NeverCancelled).unwrap();
+        (plan, result)
     }
 
     #[test]

@@ -1068,8 +1068,12 @@ the notch between them is sharp, reported as a `seam_closing` of half that.
     the cutter's own correlated trail proves the whole-stroke
     leading-contact bound is exactly 180° (including the two boundary
     radii); this is an analytic line certificate, not an angular tolerance
-    or an endpoint check. Curved strokes still need the ordinary whole-stroke
-    query to settle.
+    or an endpoint check. A level arc has the same half turn: just before
+    any pose the cutter was behind it along the arc, so everything behind is
+    already cut. It is used where the wider query does not settle, which in
+    solid material it never does for an arc. An unproven straight stroke is
+    halved so that only the stretch without a proof becomes entry motion; an
+    arc becomes entry motion as a whole.
     This needs an entry that allows a helix or a ramp. With
     `StockEdgeEntry(helix=None)` a pass that has cut something ends before
     the stroke (`pass_ends_unproven`), and what is left is cut from another
@@ -1084,11 +1088,10 @@ the notch between them is sharp, reported as a `seam_closing` of half that.
     confinement. A stroke whose bound the wider query leaves unresolved is
     never cut and never entered, whatever stopped the query (#309): the
     stroke stays as it was queued, the attempt is rolled back, and the level
-    is refused naming both queries' reasons and the proof's counters. Where
-    that leaves material a working plan used to cut — corner arcs whose
-    certificate does not resolve at default budgets — that is a proof
-    limitation, tracked as one: the fix is a proof improvement or an
-    independently certified alternative path, not an unproven move.
+    is refused naming both queries' reasons and the proof's counters. Every
+    level line and arc has the half turn as a bound, so this is left for a
+    stroke with neither, and for `max_corner_engagement_deg`: a stroke not
+    proven within that cap is refused, whatever the half turn says.
   - **Each layer ends with a pass along the walls**, where stock still
     stands beside them. The front's passes end at a wall a stepover apart,
     which leaves a cusp between every two pass ends, well over the

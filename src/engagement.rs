@@ -2318,6 +2318,34 @@ fn straight_leading_trail_bound(span: &Span<'_>, metric: Metric) -> Option<f64> 
         .then_some(PI)
 }
 
+/// The leading contact no flat motion exceeds at any pose after its start, on
+/// lines and arcs alike: half a turn.
+///
+/// The centres just before a pose lie behind it along the path's own heading
+/// there, up to second order in the distance, so every circumference point
+/// that is behind the cutter by any angle is strictly inside the cutter at an
+/// earlier pose (`trail_sector`). What is left is the closed half ahead, of
+/// angle PI. The cutter and its trail are on the same connected path, so the
+/// path's declared position error does not enter. As in `check_leading`, the
+/// start pose is the end of the motion before and is covered by its bound.
+///
+/// The angular unions of `angular_bound` cannot show this for an arc in solid
+/// material. They reserve an angle for the heading and for rounding, and come
+/// out a hair over the half turn however short the stretch is.
+pub(crate) fn leading_half_deg(motion: &Motion) -> Option<f64> {
+    let turns = match motion.curve {
+        Curve::Line { start, end } => start[..2] != end[..2],
+        Curve::Arc {
+            start,
+            center,
+            sweep_rad,
+            ..
+        } => start[..2] != center[..2] && sweep_rad != 0.,
+        Curve::Helix { .. } => false,
+    };
+    (turns && flat(&motion.curve)).then_some(180.)
+}
+
 /// Whole LINE cutter-half enclosure in the finite inner rectangle of a
 /// committed line capsule, with a separate total-contact bound. Linear
 /// projection extrema and analytic half-circle extrema cover every axis
@@ -2990,6 +3018,53 @@ mod leading_tests {
             .check_leading(&arc, 5., 180., options, &crate::stock::NEVER)
             .unwrap();
         assert_eq!(curved.status, EngagementStatus::Unresolved, "{curved:?}");
+    }
+
+    /// The half turn that bounds the leading contact of a flat stroke holds
+    /// at every pose, by sampling: every circumference point behind the
+    /// cutter was inside it a little earlier on the same arc, for arcs wider
+    /// and tighter than the cutter and both turns. Helices and strokes that
+    /// do not move in the plane have no such bound here.
+    #[test]
+    fn half_a_turn_bounds_the_leading_contact_of_flat_strokes() {
+        let r = 5.;
+        for bend in [1., 4.9, 5., 12., 400.] {
+            for turn in [1f64, -1.] {
+                let sweep = turn * 0.6;
+                let at = |a: f64| [100. + bend * a.cos(), 50. + bend * a.sin()];
+                let (s, e) = (at(0.), at(sweep));
+                let arc = motion(Curve::Arc {
+                    start: [s[0], s[1], 5.],
+                    end: [e[0], e[1], 5.],
+                    center: [100., 50., 5.],
+                    plane: Plane::Xy,
+                    sweep_rad: sweep,
+                });
+                assert_eq!(leading_half_deg(&arc), Some(180.));
+                for f in [0.05, 0.5, 1.] {
+                    let a = f * sweep;
+                    let c = at(a);
+                    let heading = a + turn * PI / 2.;
+                    for k in 1..180 {
+                        // From just behind square on one side round to the other.
+                        let phi = heading + PI / 2. + k as f64 * PI / 180.;
+                        let p = [c[0] + r * phi.cos(), c[1] + r * phi.sin()];
+                        let covered = (1..=2000).any(|i| {
+                            let b = at(a * (1. - i as f64 / 2000. * 0.02));
+                            (p[0] - b[0]).hypot(p[1] - b[1]) < r
+                        });
+                        assert!(covered, "bend {bend} turn {turn} f {f} k {k}");
+                    }
+                }
+            }
+        }
+        assert_eq!(leading_half_deg(&line([0., 0.], [1., 0.])), Some(180.));
+        assert_eq!(leading_half_deg(&line([0., 0.], [0., 0.])), None);
+        let mut down = line([0., 0.], [1., 0.]);
+        if let Curve::Line { end, .. } = &mut down.curve {
+            end[2] -= 1.;
+        }
+        assert_eq!(leading_half_deg(&down), None);
     }
 
     /// The trail credit agrees with the same bound taken the slow way: the
