@@ -816,10 +816,14 @@ no full-width slotting, for hard materials and high-speed toolpaths.
   small ones. Above 64 million cells, the planner first bounds the grid to
   the operation, including arc extrema and the exterior margin. `Roughing`
   bounds it further, to the committed stock that still stands in the region
-  when the operation starts and what the planner looks at round it, so
-  roughing the rest of a few places on a large part needs a grid of those
-  places. The resolution and the passes stay the same. If the
-  bounded grid still exceeds that threshold, each front-search tile reads
+  when the operation starts and what the planner looks at round it. Groups of
+  leftovers farther apart than that are cut one after the other at each
+  level, nearest first, each with a grid of its own, so roughing the rest of
+  many places on a large part needs the memory of the largest of them. Stock
+  counts as standing where the committed level cuts of flat cutters have not
+  been. Stock given only as heights, or cut in other ways, is known by whole
+  cells alone, and there the walls count too. The resolution stays the same.
+  If a bounded grid still exceeds that threshold, each front-search tile reads
   enough neighbouring cells to see the entire cutter disk and steering band.
   Uniform cleared heights share storage, and each entry-search tile tracks
   its best candidate. Ties follow the same row and column order as on a
@@ -831,7 +835,8 @@ no full-width slotting, for hard materials and high-speed toolpaths.
   available`. Split the operation region or provide the required memory.
 - **The residual area of a level** (`layers[].clearing`) counts all the
   stock left in the region at that level, from the region and the stock
-  (on the steering grid, with the stock's whole-cell bounds), not from
+  (on the steering grid, with the stock's whole-cell bounds, and in a cell
+  that is partly cut with the committed cuts themselves), not from
   where the planner could stand. It is what the level's own wall pass left:
   the wall pass marks the skin it cuts cleared as it is queued, like a pass's
   strokes do, so the number is not the deeper hollow the passes before it

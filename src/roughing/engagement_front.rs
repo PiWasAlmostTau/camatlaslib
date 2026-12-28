@@ -2770,6 +2770,58 @@ fn wall_piece_is_clear(
     }
     Ok(true)
 }
+/// The strokes of a wall loop in pieces no longer than the cutter is wide.
+fn wall_pieces(wall: &[Stroke], r: f64) -> impl Iterator<Item = Stroke> {
+    wall.iter()
+        .flat_map(move |&s| {
+            let n = ((stroke_length(s) / (2. * r)).ceil() as usize).max(1);
+            (0..n).map(move |i| stroke_part(s, i as f64 / n as f64, (i + 1) as f64 / n as f64))
+        })
+        .filter(|s| stroke_length(*s) > 0.)
+}
+/// The groups of `cells` (columns and rows of a grid of `size`) that lie more
+/// than twice `around` apart, each as the box of its cells grown by `around`
+/// (first and last column and row). No two boxes overlap.
+fn windows_of<'a>(
+    cells: impl Iterator<Item = &'a [usize; 2]>,
+    around: [usize; 2],
+    size: [usize; 2],
+) -> Vec<[usize; 4]> {
+    let mut boxes: Vec<[usize; 4]> = vec![];
+    for at in cells {
+        if boxes
+            .iter()
+            .any(|b| (0..2).all(|k| b[k] + around[k] <= at[k] && at[k] + around[k] <= b[k + 2]))
+        {
+            continue;
+        }
+        let mut grown = [
+            at[0].saturating_sub(around[0]),
+            at[1].saturating_sub(around[1]),
+            at[0] + around[0],
+            at[1] + around[1],
+        ];
+        // A box that takes in another is larger, and may meet more.
+        while let Some(i) = boxes
+            .iter()
+            .position(|b| (0..2).all(|k| b[k] <= grown[k + 2] && grown[k] <= b[k + 2]))
+        {
+            let b = boxes.swap_remove(i);
+            for k in 0..2 {
+                grown[k] = grown[k].min(b[k]);
+                grown[k + 2] = grown[k + 2].max(b[k + 2]);
+            }
+        }
+        boxes.push(grown);
+    }
+    for b in &mut boxes {
+        for k in 0..2 {
+            b[k + 2] = b[k + 2].min(size[k] - 1);
+        }
+    }
+    boxes.sort();
+    boxes
+}
 /// Work one chord of a wall piece may spend proving itself clear.
 const WALL_PIECE_WORK: u64 = 200_000;
 /// The stroke a queued move at depth was made from (`Stroke::curve`); a helix
@@ -3110,10 +3162,19 @@ pub(crate) struct EngagementFrontPlan {
     /// The box the steering grid of a large blank is cut to (`steer_within`);
     /// None: this level's own region.
     steered: Option<[f64; 4]>,
-    /// The part of that box a large grid needs, where the stock this
-    /// operation starts from is mostly cut (`standing_box`); one box for all
-    /// its levels. None: all of it.
-    standing: Option<[f64; 4]>,
+    /// On a large blank, the parts of that box where the stock this operation
+    /// starts from still stands (`look_only_where_stock_stands`): the level is
+    /// planned in one after the other, each with a steering grid of its own.
+    /// Empty: one grid for all of it.
+    windows: Vec<[f64; 4]>,
+    /// The window being planned; the ones before it are done.
+    window: usize,
+    /// Region area with stock no centre reaches outside the windows (mm^2).
+    left_outside_mm2: f64,
+    /// Stock left in the windows done (mm^2), by why, as `finish_report` has
+    /// it, and how many unentered areas they had.
+    left_mm2: [f64; 3],
+    unentered_before: usize,
     /// Where the level leaves the cutter (`leave_for_next`).
     leave: Leave,
     /// The cutter's true position while the level is entered from the one
@@ -3370,7 +3431,11 @@ impl EngagementFrontPlan {
             refuse_unentered: false,
             entry_areas_checked: false,
             steered: None,
-            standing: None,
+            windows: vec![],
+            window: 0,
+            left_outside_mm2: 0.,
+            left_mm2: [0.; 3],
+            unentered_before: 0,
             leave: Leave::default(),
             rise_from: None,
             at_wall: false,
@@ -3442,9 +3507,6 @@ impl EngagementFrontPlan {
     pub(crate) fn steer_within(&mut self, bounds: Option<[f64; 4]>) {
         self.steered = bounds;
     }
-    pub(crate) fn steer_where_stock_stands(&mut self, bounds: Option<[f64; 4]>) {
-        self.standing = bounds;
-    }
     /// How far from standing stock this level looks at the steering grid,
     /// beyond the margin every grid has round its box: along a routed link
     /// (`choose_approach`: no longer than 18 r) and round it (`routed_link`:
@@ -3477,151 +3539,285 @@ impl EngagementFrontPlan {
         let c = step[0] / (step[0] / want).ceil();
         (c, 3. * self.r + self.op.radial_allowance_mm + 24. * c)
     }
-    /// The box of the stock cells this level may have to cut: those that hold
-    /// material for its steering grid and that its region touches. No cell is
-    /// missed: a cell the region's boundary passes through counts, and any
-    /// other is inside or outside as its centre is.
-    fn standing_bounds(
-        &self,
+    /// The stock cells where this level may have something to cut, as columns
+    /// and rows, and those where stock stands that no centre reaches, with its
+    /// area (mm^2).
+    ///
+    /// Cells the region does not touch are neither. In one that no cut has
+    /// been through and the region covers, stock stands. In any other it does
+    /// where the committed sweeps leave a centre of the steering lattice
+    /// uncut, and is the level's to cut where that lies as far inside the
+    /// region as the cutter ever reaches: a wall cut to the allowance goes
+    /// through cells whose bounds stay as high as the wall for good.
+    #[allow(clippy::type_complexity)]
+    fn standing_cells(
+        &mut self,
         stock: &Stock,
         cancel: &impl CancelSignal,
-    ) -> Result<Option<[f64; 4]>, String> {
+    ) -> Result<(Vec<[usize; 2]>, Vec<([usize; 2], f64)>), String> {
+        let (mut standing, mut left) = (vec![], vec![]);
+        let Some(own) = self.region_bounds() else {
+            return Ok((standing, left));
+        };
         let [nx, ny] = stock.dimensions();
         let step = stock.cell_widths_mm();
         let low = stock.spec().min_mm;
         let cells = stock.cells();
+        let (c, _) = self.lattice(stock);
+        // Reachable cells are at least this far inside (`grid_clearance`: its
+        // half cells and shares outweigh what a distance between cell centres
+        // is out by).
+        let off = self.op.radial_allowance_mm + c;
         let mut edges = vec![];
         for part in &self.guides.source_region().definition().components {
             for ring in std::iter::once(&part.outer).chain(&part.holes) {
-                flatten(ring, step[0].min(step[1]) / 8., &mut edges);
+                flatten(ring, c / 8., &mut edges);
             }
         }
-        // The cells from `a` to `b` along an axis, and one more each way: the
-        // chords of an arc are up to an eighth of a cell off it.
+        // The stock rows or columns from `a` to `b`.
         let span = |a: f64, b: f64, axis: usize, n: usize| {
             let at = |v: f64| ((v - low[axis]) / step[axis]).floor();
-            let from = (at(a.min(b)) - 1.).max(0.);
-            let to = (at(a.max(b)) + 1.).min(n as f64 - 1.);
+            let (from, to) = (at(a.min(b)).max(0.), at(a.max(b)).min(n as f64 - 1.));
             (from <= to).then_some((from as usize, to as usize))
-        };
-        // Only the rows and columns the region spans.
-        let Some(own) = self.region_bounds() else {
-            return Ok(None);
         };
         let (Some(columns), Some(rows)) =
             (span(own[0], own[2], 0, nx), span(own[1], own[3], 1, ny))
         else {
-            return Ok(None);
+            return Ok((standing, left));
         };
-        let mut touched = vec![false; nx * ny];
-        let mut crossings: Vec<Vec<f64>> = vec![vec![]; ny];
+        let mut beside: Vec<Vec<(Point, Point)>> = vec![vec![]; ny];
         for (i, &(a, b)) in edges.iter().enumerate() {
             if i.is_multiple_of(1024) && cancel.is_cancelled() {
                 return Err("engagement_front planning cancelled".into());
             }
-            let Some((j0, j1)) = span(a[1], b[1], 1, ny) else {
-                continue;
+            let (from, to) = (a[1].min(b[1]) - off, a[1].max(b[1]) + off);
+            if let Some((j0, j1)) = span(from, to, 1, ny) {
+                for row in &mut beside[j0..=j1] {
+                    row.push((a, b));
+                }
+            }
+        }
+        let top = self.z + self.material_guard();
+        let (scene, cursor) = self.committed_scene(stock, cancel)?;
+        // The first lattice row or column whose centre is at `lo` or past it.
+        let first = |lo: f64, axis: usize| ((lo - low[axis]) / c - 0.5).ceil() as i64;
+        let centre = |k: i64, axis: usize| low[axis] + (k as f64 + 0.5) * c;
+        // Whether the region holds the place at `x` in a row it crosses there.
+        let inside = |row: &[f64], x: f64| row.partition_point(|&at| at <= x) % 2 == 1;
+        let mut near = vec![];
+        for (j, beside) in beside.iter().enumerate().take(rows.1 + 1).skip(rows.0) {
+            let (y0, y1) = (
+                low[1] + j as f64 * step[1],
+                low[1] + (j + 1) as f64 * step[1],
+            );
+            let crossings = |y: f64| {
+                let mut row: Vec<f64> = beside
+                    .iter()
+                    .filter(|(a, b)| (a[1] > y) != (b[1] > y))
+                    .map(|(a, b)| a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]))
+                    .collect();
+                row.sort_by(f64::total_cmp);
+                row
             };
-            for j in j0..=j1 {
-                // The stretch of the edge beside this row and its neighbours.
-                let row = low[1] + j as f64 * step[1];
-                let at = |y: f64| {
-                    let t = ((y - a[1]) / (b[1] - a[1])).clamp(0., 1.);
-                    a[0] + t * (b[0] - a[0])
-                };
-                let (x0, x1) = if a[1] == b[1] {
-                    (a[0], b[0])
-                } else {
-                    (at(row - step[1]), at(row + 2. * step[1]))
-                };
-                if let Some((i0, i1)) = span(x0, x1, 0, nx) {
-                    touched[j * nx + i0..=j * nx + i1].fill(true);
-                }
-                let y = row + 0.5 * step[1];
-                if (a[1] > y) != (b[1] > y) {
-                    crossings[j].push(a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]));
-                }
-            }
-        }
-        let mut found: Option<[usize; 4]> = None;
-        let rows_of_it = crossings.iter_mut().enumerate().take(rows.1 + 1);
-        for (j, row) in rows_of_it.skip(rows.0) {
-            if j.is_multiple_of(256) && cancel.is_cancelled() {
-                return Err("engagement_front planning cancelled".into());
-            }
-            row.sort_by(f64::total_cmp);
-            let mut passed = 0;
+            let middle = crossings(0.5 * (y0 + y1));
+            let lines: Vec<(f64, Vec<f64>)> = (first(y0, 1)..first(y1, 1))
+                .map(|k| (centre(k, 1), crossings(centre(k, 1))))
+                .collect();
             for i in columns.0..=columns.1 {
-                let x = low[0] + (i as f64 + 0.5) * step[0];
-                while row.get(passed).is_some_and(|&at| at <= x) {
-                    passed += 1;
+                let cell = cells[j * nx + i];
+                if cell.upper_mm <= top {
+                    continue;
                 }
-                let k = j * nx + i;
-                if (touched[k] || passed % 2 == 1)
-                    && cells[k].upper_mm > self.z + self.material_guard()
-                {
-                    let b = found.get_or_insert([i, j, i, j]);
-                    *b = [b[0].min(i), b[1].min(j), b[2].max(i), b[3].max(j)];
+                if cancel.is_cancelled() {
+                    return Err("engagement_front planning cancelled".into());
+                }
+                let (x0, x1) = (
+                    low[0] + i as f64 * step[0],
+                    low[0] + (i + 1) as f64 * step[0],
+                );
+                near.clear();
+                near.extend(
+                    beside
+                        .iter()
+                        .filter(|(a, b)| a[0].max(b[0]) >= x0 - off && a[0].min(b[0]) <= x1 + off),
+                );
+                if near.is_empty() {
+                    if !inside(&middle, 0.5 * (x0 + x1)) {
+                        continue;
+                    }
+                    if cell.lower_mm > top {
+                        standing.push([i, j]);
+                        continue;
+                    }
+                }
+                let (mut uncut, mut reached) = (0usize, false);
+                'cell: for (y, line) in &lines {
+                    for k in first(x0, 0)..first(x1, 0) {
+                        let p = [centre(k, 0), *y];
+                        if !near.is_empty() && !inside(line, p[0])
+                            || cell.lower_mm <= top && self.is_swept(&scene, p, cancel)?
+                        {
+                            continue;
+                        }
+                        uncut += 1;
+                        if near.iter().all(|&&(a, b)| {
+                            crate::geometry::point_segment_distance_sq(p, a, b) >= off * off
+                        }) {
+                            reached = true;
+                            break 'cell;
+                        }
+                    }
+                }
+                if reached {
+                    standing.push([i, j]);
+                } else if uncut > 0 {
+                    left.push(([i, j], uncut as f64 * c * c));
                 }
             }
         }
-        Ok(found.map(|b| {
-            [
-                low[0] + b[0] as f64 * step[0],
-                low[1] + b[1] as f64 * step[1],
-                low[0] + (b[2] + 1) as f64 * step[0],
-                low[1] + (b[3] + 1) as f64 * step[1],
-            ]
-        }))
+        // What a wall run would cut counts, however thin it is.
+        if self.wall_runs {
+            for s in self
+                .wall_loops()
+                .iter()
+                .flat_map(|wall| wall_pieces(wall, self.r))
+            {
+                if !wall_piece_is_clear(&scene, s, self.z, self.r, self.op.tolerance_mm, cancel)? {
+                    for p in [s.a, s.b] {
+                        if let (Some((i, _)), Some((j, _))) =
+                            (span(p[0], p[0], 0, nx), span(p[1], p[1], 1, ny))
+                        {
+                            standing.push([i, j]);
+                        }
+                    }
+                }
+            }
+        }
+        self.proof = Some((scene, cursor));
+        Ok((standing, left))
     }
-    /// The box that holds everything the levels `plans` of one operation can
-    /// still cut and all they look at round it; `None` where that is no less
-    /// than their regions. A rest operation on a large part has a few corners
-    /// to cut, and its grid need not span the part (#193).
+    /// Whether the committed sweeps of `scene` went over `p` at this level.
+    /// It steers the planner only: every stroke is still proven.
+    fn is_swept(
+        &self,
+        scene: &EngagementScene,
+        p: Point,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        const WORK: u64 = 100_000;
+        let swept = scene.point_near_cleared_sweep(p, self.z, 0., &mut { WORK }, cancel)?;
+        Ok(swept == Some(true))
+    }
+    /// On a large blank, have the levels `plans` of one operation plan only
+    /// where stock stands that they can cut, in one window for each group of
+    /// it that lies too far from the rest for a grid round the one to matter
+    /// to the other. A rest operation on a large part has a few corners to
+    /// cut, and its grid need not span the part (#193).
     ///
     /// Stock only ever gets lower, so what does not stand when the operation
-    /// starts does not stand later: one box serves every level, and each
-    /// hands its cleared heights on to the next.
-    pub(crate) fn standing_box(
-        plans: &[&Self],
+    /// starts does not stand later: the windows serve every level.
+    pub(crate) fn look_only_where_stock_stands(
+        plans: &mut [&mut Self],
         stock: &Stock,
         cancel: &impl CancelSignal,
-    ) -> Result<Option<[f64; 4]>, String> {
-        let around = |a: [f64; 4], b: [f64; 4]| {
-            [
-                a[0].min(b[0]),
-                a[1].min(b[1]),
-                a[2].max(b[2]),
-                a[3].max(b[3]),
-            ]
-        };
+    ) -> Result<(), String> {
         if !plans.iter().any(|p| p.blank_is_large(stock)) {
-            return Ok(None);
+            return Ok(());
         }
-        let Some(whole) = plans
-            .iter()
-            .filter_map(|p| p.steered.or_else(|| p.region_bounds()))
-            .reduce(around)
-        else {
-            return Ok(None);
-        };
-        let mut standing: Option<[f64; 4]> = None;
-        for plan in plans {
-            if let Some(b) = plan.standing_bounds(stock, cancel)? {
-                let reach = plan.standing_reach();
-                let b = [b[0] - reach, b[1] - reach, b[2] + reach, b[3] + reach];
-                standing = Some(standing.map_or(b, |s| around(s, b)));
+        let step = stock.cell_widths_mm();
+        let low = stock.spec().min_mm;
+        let mut found = vec![];
+        let mut reach = 0f64;
+        // (One scene of the committed sweeps serves all levels in turn.)
+        let mut scene = None;
+        for plan in plans.iter_mut() {
+            plan.proof = scene.take();
+            found.push(plan.standing_cells(stock, cancel)?);
+            scene = plan.proof.take();
+            reach = reach.max(plan.standing_reach());
+        }
+        plans[0].proof = scene;
+        let around = step.map(|s| (reach / s).ceil() as usize);
+        let boxes = windows_of(
+            found.iter().flat_map(|(standing, _)| standing),
+            around,
+            stock.dimensions(),
+        );
+        for (plan, (standing, left)) in plans.iter_mut().zip(found) {
+            let Some(own) = plan.steered.or_else(|| plan.region_bounds()) else {
+                continue;
+            };
+            let within = |b: &[usize; 4], at: &[usize; 2]| {
+                (0..2).all(|k| b[k] <= at[k] && at[k] <= b[k + 2])
+            };
+            let mm = |b: &[usize; 4]| {
+                [
+                    low[0] + b[0] as f64 * step[0],
+                    low[1] + b[1] as f64 * step[1],
+                    low[0] + (b[2] + 1) as f64 * step[0],
+                    low[1] + (b[3] + 1) as f64 * step[1],
+                ]
+            };
+            let mut mine: Vec<[usize; 4]> = vec![];
+            for b in &boxes {
+                if standing.iter().any(|at| within(b, at)) {
+                    mine.push(*b);
+                }
             }
+            if let [only] = mine[..] {
+                let b = mm(&only);
+                if (0..2).all(|k| b[k] <= own[k] && b[k + 2] >= own[k + 2]) {
+                    continue;
+                }
+            }
+            if mine.is_empty() {
+                // Nothing stands: any place will do to find that out.
+                let at: [usize; 2] = std::array::from_fn(|k| {
+                    let last = stock.dimensions()[k] - 1;
+                    (((own[k] - low[k]) / step[k]).max(0.) as usize).min(last)
+                });
+                mine.push([at[0], at[1], at[0], at[1]]);
+            }
+            plan.left_outside_mm2 = left
+                .iter()
+                .filter(|(at, _)| !mine.iter().any(|b| within(b, at)))
+                .map(|(_, area)| area)
+                .sum();
+            plan.windows = mine.iter().map(mm).collect();
         }
-        // Nothing stands: any place will do to find that out.
-        let b = standing.unwrap_or([whole[0], whole[1], whole[0], whole[1]]);
-        let b = [
-            b[0].max(whole[0]),
-            b[1].max(whole[1]),
-            b[2].min(whole[2]),
-            b[3].min(whole[3]),
-        ];
-        Ok((b != whole && b[0] <= b[2] && b[1] <= b[3]).then_some(b))
+        Ok(())
+    }
+    /// The window being planned, if the level has windows.
+    fn at_window(&self) -> Option<[f64; 4]> {
+        self.windows.get(self.window).copied()
+    }
+    /// Take the window nearest the cutter of those not done yet.
+    fn choose_window(&mut self) {
+        let p = self.position;
+        let off = |b: &[f64; 4]| {
+            let [dx, dy] = [0, 1].map(|k| (b[k] - p[k]).max(p[k] - b[k + 2]).max(0.));
+            metallic::hypot(dx, dy)
+        };
+        let rest = self.windows.iter().enumerate().skip(self.window);
+        if let Some((next, _)) = rest.min_by(|a, b| off(a.1).total_cmp(&off(b.1))) {
+            self.windows.swap(self.window, next);
+        }
+    }
+    /// Go on from a window that is done to the next; `false`: it was the last.
+    fn next_window(&mut self, cancel: &impl CancelSignal) -> Result<bool, String> {
+        if self.window + 1 >= self.windows.len() {
+            return Ok(false);
+        }
+        self.left_mm2 = self.count_left(cancel)?;
+        self.unentered_before = self.report.unentered_areas.len();
+        self.window += 1;
+        self.layer = None;
+        self.entry_areas_checked = false;
+        self.walls_done = false;
+        self.remnant = false;
+        self.area_mm2 = None;
+        self.link_failed.set(None);
+        Ok(true)
     }
     /// Where to leave the cutter when the level is done.
     pub(crate) fn leave_for_next(&mut self, leave: Leave) {
@@ -3637,8 +3833,19 @@ impl EngagementFrontPlan {
     }
     /// This level's reachable material area (left, at its start) as of the
     /// last candidate refresh; `None` before the first.
+    ///
+    /// Of a level with windows only the one being planned has been looked at:
+    /// each counts as much as that one.
     pub(crate) fn area_mm2(&self) -> Option<(f64, f64)> {
-        self.area_mm2
+        if self.windows.len() < 2 {
+            return self.area_mm2;
+        }
+        let (left, start) = self.area_mm2.unwrap_or((1., 1.));
+        let after = self.windows.len() - 1 - self.window;
+        Some((
+            left + start * after as f64,
+            start * self.windows.len() as f64,
+        ))
     }
     pub(crate) fn activate_layer(
         &mut self,
@@ -3683,7 +3890,13 @@ impl EngagementFrontPlan {
     /// that generation. Dropping it here made the layer after every empty
     /// step-up steer from whole-cell stock bounds, which see material along
     /// walls that earlier layers had cut, and run passes in air.
+    ///
+    /// None from a level planned in windows: a layer reads what was cut from
+    /// the committed sweeps.
     pub(crate) fn take_memory(&mut self) -> Option<FrontMemory> {
+        if self.windows.len() > 1 {
+            return None;
+        }
         if self.generation.is_none() {
             if let Some(memory) = self.memory.take() {
                 return Some(memory);
@@ -3720,51 +3933,66 @@ impl EngagementFrontPlan {
         }
         self.report.entry_proofs_unresolved = self.guides.entry_proofs_unresolved();
         if self.report.geometric_residual_status == ResidualStatus::Pending {
-            match &self.layer {
-                Some(layer) => {
-                    // Every cell of the region that still holds stock above
-                    // the level, from the region and the stock themselves,
-                    // not from where the planner could stand (#250); split
-                    // by why it is left. A tool centre fits where the room
-                    // to the walls is the cutter radius and the allowance;
-                    // the cutter reaches its radius from there.
-                    let g = layer.g;
-                    let mut to_fit = None;
-                    let mut left = [0usize; 3];
-                    for k in 0..layer.stock_above.len() {
-                        if k.is_multiple_of(8192) && cancel.is_cancelled() {
-                            return Err("engagement_front report cancelled".into());
-                        }
-                        if !layer.material(k) {
-                            continue;
-                        }
-                        if layer.reachable[k] {
-                            left[0] += 1;
-                        } else if layer.inside[k] {
-                            // Reachable material needs no wall-distance classification.
-                            // Build this field only if some residual needs it.
-                            let distances = match &to_fit {
-                                Some(distances) => distances,
-                                None => to_fit.insert(layer.distances_to_fitting_centres(
-                                    self.r + self.op.radial_allowance_mm,
-                                    cancel,
-                                )?),
-                            };
-                            left[if distances[k] <= self.r { 1 } else { 2 }] += 1;
-                        }
-                    }
-                    let area = |cells: usize| cells as f64 * g.c * g.c;
-                    self.report.residual_reachable_area_mm2 = Some(area(left[0]));
-                    self.report.residual_unresolved_area_mm2 = Some(area(left[1]));
-                    self.report.residual_unreachable_area_mm2 = Some(area(left[2]));
-                    self.report.geometric_residual_area_mm2 =
-                        Some(area(left[0] + left[1] + left[2]));
-                    self.report.geometric_residual_status = ResidualStatus::Estimated;
-                }
-                None => self.report.geometric_residual_status = ResidualStatus::Unknown,
+            if self.layer.is_some() {
+                let mut left = self.count_left(cancel)?;
+                left[2] += self.left_outside_mm2;
+                self.report.residual_reachable_area_mm2 = Some(left[0]);
+                self.report.residual_unresolved_area_mm2 = Some(left[1]);
+                self.report.residual_unreachable_area_mm2 = Some(left[2]);
+                self.report.geometric_residual_area_mm2 = Some(left[0] + left[1] + left[2]);
+                self.report.geometric_residual_status = ResidualStatus::Estimated;
+            } else {
+                self.report.geometric_residual_status = ResidualStatus::Unknown;
             }
         }
         Ok(())
+    }
+
+    /// The stock left in the level's region, with that of the windows done:
+    /// reachable, unresolved and unreachable (mm^2).
+    fn count_left(&self, cancel: &impl CancelSignal) -> Result<[f64; 3], String> {
+        let layer = self.layer.as_ref().unwrap();
+        // Every cell of the region that still holds stock above the level,
+        // from the region and the stock themselves, not from where the
+        // planner could stand (#250); split by why it is left. A tool centre
+        // fits where the room to the walls is the cutter radius and the
+        // allowance; the cutter reaches its radius from there.
+        let g = layer.g;
+        let window = self.at_window();
+        let mut to_fit = None;
+        let mut left = [0usize; 3];
+        for k in 0..layer.stock_above.len() {
+            if k.is_multiple_of(8192) && cancel.is_cancelled() {
+                return Err("engagement_front report cancelled".into());
+            }
+            if !layer.material(k) {
+                continue;
+            }
+            // (The grid goes on past its window, where another may count.)
+            if let Some(b) = window {
+                let p = g.center(k);
+                if (0..2).any(|k| p[k] < b[k] || p[k] >= b[k + 2]) {
+                    continue;
+                }
+            }
+            if layer.reachable[k] {
+                left[0] += 1;
+            } else if layer.inside[k] {
+                // Reachable material needs no wall-distance classification.
+                // Build this field only if some residual needs it.
+                let distances = match &to_fit {
+                    Some(distances) => distances,
+                    None => to_fit.insert(layer.distances_to_fitting_centres(
+                        self.r + self.op.radial_allowance_mm,
+                        cancel,
+                    )?),
+                };
+                left[if distances[k] <= self.r { 1 } else { 2 }] += 1;
+            }
+        }
+        Ok(std::array::from_fn(|why| {
+            self.left_mm2[why] + left[why] as f64 * g.c * g.c
+        }))
     }
 
     fn grid_for(&mut self, stock: &Stock) -> Result<Grid, String> {
@@ -3779,16 +4007,17 @@ impl EngagementFrontPlan {
         // prepared bounds include arcs; the same exterior margin keeps the
         // grid border outside all region, cutter and steering queries (#193).
         // Where most of that region is cut already, only what still stands
-        // needs a grid (`standing_box`).
-        if cells(nx, ny) > DENSE_CELLS as u128
+        // needs a grid (`look_only_where_stock_stands`).
+        let window = self.at_window();
+        if (cells(nx, ny) > DENSE_CELLS as u128 || window.is_some())
             && let Some(own) = self.steered.or_else(|| self.region_bounds())
         {
-            // (A level whose own region is smaller than the box of what
-            // stands for all of them keeps its own.)
-            let area = |b: [f64; 4]| (b[2] - b[0]) * (b[3] - b[1]);
-            let standing = self.standing.filter(|&b| area(b) < area(own));
-            let bounds = standing.unwrap_or(own);
-            let what = match standing {
+            // (A window goes no farther than the region.)
+            let bounds = window.map_or(own, |b| {
+                let inside = |k: usize, v: f64| v.clamp(own[k % 2], own[k % 2 + 2]);
+                std::array::from_fn(|k| inside(k, b[k]))
+            });
+            let what = match window {
                 Some(_) => "standing stock in the operation region",
                 None => "operation region",
             };
@@ -4083,23 +4312,42 @@ impl EngagementFrontPlan {
         let smin = stock.spec().min_mm;
         let tiled = n > DENSE_CELLS;
         let material_guard = self.material_guard();
-        let stock_above = (0..n)
-            .map(|k| {
-                let p = g.center(k);
-                let i = ((p[0] - smin[0]) / step[0]).floor();
-                let j = ((p[1] - smin[1]) / step[1]).floor();
-                if i < 0. || j < 0. || i >= snx as f64 || j >= sny as f64 {
-                    false
-                } else {
-                    cells[j as usize * snx + i as usize].upper_mm > self.z + material_guard
-                }
-            })
-            .collect();
+        let top = self.z + material_guard;
+        let mut stock_above = vec![false; n];
+        let mut partly_cut = vec![];
+        for (k, above) in stock_above.iter_mut().enumerate() {
+            let p = g.center(k);
+            let i = ((p[0] - smin[0]) / step[0]).floor();
+            let j = ((p[1] - smin[1]) / step[1]).floor();
+            if i < 0. || j < 0. || i >= snx as f64 || j >= sny as f64 {
+                continue;
+            }
+            let cell = cells[j as usize * snx + i as usize];
+            *above = cell.upper_mm > top;
+            if *above && cell.lower_mm <= top && inside[k] {
+                partly_cut.push(k);
+            }
+        }
+        // A stock cell that cuts have been through in part stands at its
+        // highest point all over in those bounds. The cuts themselves say
+        // which of it is gone.
+        if !partly_cut.is_empty() {
+            let (scene, cursor) = self.committed_scene(stock, cancel)?;
+            for k in partly_cut {
+                stock_above[k] = !self.is_swept(&scene, g.center(k), cancel)?;
+            }
+            self.proof = Some((scene, cursor));
+        }
+        let window = self.at_window();
         let cleared = match self.memory.take() {
             Some(m) if m.grid == g && Some(m.generation) == Some(stock.generation()) => {
                 self.report.stock_top_carried = true;
                 self.carried_generation = Some(m.generation);
                 m.cleared
+            }
+            // (The level before had another window: the sweeps say as much.)
+            Some(m) if m.grid != g && window.is_some() => {
+                HeightsGrid::filled(n, f64::INFINITY, tiled)
             }
             Some(_) => {
                 self.report.diagnostics.push("previous layer's steering memory did not match the committed stock; steering from whole-cell stock bounds only".into());
@@ -7511,31 +7759,34 @@ impl EngagementFrontPlan {
             },
         }
         let z = self.z;
-        let longest = 2. * self.r;
         let bridge = self.op.feed_mm_min * (self.heights.feed - z).max(0.) / self.op.plunge_mm_min;
         let loops = self.wall_loops();
         if loops.is_empty() {
             return Ok(());
         }
         let (scene, cursor) = self.committed_scene(stock, cancel)?;
+        // (The pieces in another window are cut from there.)
+        let window = self.at_window();
+        let in_window = |s: &Stroke| {
+            window.is_none_or(|b| {
+                [s.a, s.b]
+                    .iter()
+                    .any(|p| (0..2).all(|k| b[k] <= p[k] && p[k] <= b[k + 2]))
+            })
+        };
         let mut walls: Vec<Wall> = vec![];
         let mut failed = None;
         'loops: for wall in loops {
-            let pieces: Vec<Stroke> = wall
-                .iter()
-                .flat_map(|&s| {
-                    let n = ((stroke_length(s) / longest).ceil() as usize).max(1);
-                    (0..n).map(move |i| {
-                        stroke_part(s, i as f64 / n as f64, (i + 1) as f64 / n as f64)
-                    })
-                })
-                .filter(|s| stroke_length(*s) > 0.)
-                .collect();
+            let pieces: Vec<Stroke> = wall_pieces(&wall, self.r).collect();
             let mut cuts = Vec::with_capacity(pieces.len());
             for s in &pieces {
                 if cancel.is_cancelled() {
                     failed = Some("engagement_front planning cancelled".to_string());
                     break 'loops;
+                }
+                if !in_window(s) {
+                    cuts.push(false);
+                    continue;
                 }
                 match wall_piece_is_clear(&scene, *s, z, self.r, self.op.tolerance_mm, cancel) {
                     Ok(clear) => cuts.push(!clear),
@@ -7556,7 +7807,13 @@ impl EngagementFrontPlan {
                     let mut count = 0;
                     let mut length = 0.;
                     while !cuts[(i + count) % n] {
-                        length += stroke_length(pieces[(i + count) % n]);
+                        // (Another window's stock is not to be run through.)
+                        let piece = &pieces[(i + count) % n];
+                        length += if in_window(piece) {
+                            stroke_length(*piece)
+                        } else {
+                            f64::INFINITY
+                        };
                         count += 1;
                     }
                     gaps.push((i, count, length));
@@ -8169,7 +8426,8 @@ impl EngagementFrontPlan {
                 layer.dead[k] = true;
             }
         }
-        self.report.unentered_areas = areas;
+        self.report.unentered_areas.truncate(self.unentered_before);
+        self.report.unentered_areas.extend(areas);
         match self.report.unentered_areas.first() {
             Some(area) if self.refuse_unentered => Err(area.message(&self.op.id)),
             _ => Ok(()),
@@ -8557,6 +8815,7 @@ impl EngagementFrontPlan {
         }
         while self.pending.is_empty() && !self.finished {
             if self.layer.is_none() {
+                self.choose_window();
                 self.build_layer(stock, cancel)?;
             }
             // A cancelled entry search leaves a built layer. Retrying must
@@ -8568,6 +8827,9 @@ impl EngagementFrontPlan {
             if !self.plan_pass(stock, cancel)? {
                 if (self.wall_pass || self.wall_runs) && !self.walls_done {
                     self.walls_done = self.wall_phase(stock, cancel)?;
+                    continue;
+                }
+                if self.next_window(cancel)? {
                     continue;
                 }
                 let here = self.position;
@@ -11697,63 +11959,94 @@ mod tests {
     }
 
     #[test]
-    fn standing_bounds_hold_every_uncut_stock_cell_the_region_touches() {
-        // Two semicircles between x=0 and x=20 whose vertices are at x=10; a
-        // slanted needle thinner than a stock cell; both far from the edges
-        // of the blank, which is uncut.
-        for (vertices, extent) in [
-            (
-                serde_json::json!([[110., 100., 1.], [110., 120., 1.]]),
-                [100., 100., 120., 120.],
-            ),
-            (
-                serde_json::json!([[100., 100., 0.], [160.02, 131., 0.], [160., 131.02, 0.]]),
-                [100., 100., 160.02, 131.02],
-            ),
-        ] {
-            let (plan, stock) = bounded_grid_plan(300., Some(vertices));
-            let b = plan
-                .standing_bounds(&stock, &NeverCancelled)
-                .unwrap()
-                .unwrap();
-            let step = stock.cell_widths_mm();
-            for axis in 0..2 {
-                assert!(b[axis] <= extent[axis] && b[axis + 2] >= extent[axis + 2]);
-                assert!(b[axis] >= extent[axis] - 3. * step[axis]);
-                assert!(b[axis + 2] <= extent[axis + 2] + 3. * step[axis]);
-            }
-            assert!(plan.standing_bounds(&stock, &|| true).is_err());
+    fn stock_stands_in_every_uncut_cell_the_cutter_can_reach() {
+        // Two semicircles between x=100 and x=120 whose vertices are at
+        // x=110, on a blank that is uncut.
+        let circle = serde_json::json!([[110., 100., 1.], [110., 120., 1.]]);
+        let (mut plan, stock) = bounded_grid_plan(300., Some(circle));
+        let (standing, _) = plan.standing_cells(&stock, &NeverCancelled).unwrap();
+        plan.build_layer(&stock, &NeverCancelled).unwrap();
+        let step = stock.cell_widths_mm();
+        let layer = plan.layer.as_ref().unwrap();
+        let mut reached = std::collections::HashSet::new();
+        for k in (0..layer.reachable.len()).filter(|&k| layer.reachable[k]) {
+            let p = layer.g.center(k);
+            reached.insert([0, 1].map(|k| (p[k] / step[k]) as usize));
         }
+        assert!(reached.len() > 10);
+        for cell in &reached {
+            assert!(standing.contains(cell), "{cell:?}");
+        }
+        for &[i, j] in &standing {
+            let off = |i: usize, k: usize, c: f64| {
+                let low = i as f64 * step[k];
+                (low - c).max(c - low - step[k]).max(0.)
+            };
+            assert!(off(i, 0, 110.).hypot(off(j, 1, 110.)) < 10.);
+        }
+        assert!(plan.standing_cells(&stock, &|| true).is_err());
     }
 
     #[test]
-    fn a_large_grid_spans_what_stands_and_a_fitting_or_uncut_one_is_unchanged() {
+    fn a_large_blank_is_planned_in_windows_and_a_fitting_or_uncut_one_as_before() {
         let square =
             |a: f64, b: f64| serde_json::json!([[a, a, 0.], [b, a, 0.], [b, b, 0.], [a, b, 0.]]);
-        // All of the region stands: the box is no less, so there is none.
-        let (plan, stock) = bounded_grid_plan(1000., Some(square(0., 1000.)));
-        assert_eq!(
-            EngagementFrontPlan::standing_box(&[&plan], &stock, &NeverCancelled).unwrap(),
-            None
-        );
-        // Told that only one corner stands, the grid has the same lattice
-        // over that corner alone, and needs little memory.
-        let (mut whole, _) = bounded_grid_plan(1000., Some(square(0., 1000.)));
+        let look = |plan: &mut EngagementFrontPlan, stock: &Stock| {
+            EngagementFrontPlan::look_only_where_stock_stands(&mut [plan], stock, &NeverCancelled)
+                .unwrap();
+        };
+        // All of the region stands: one grid for it.
+        let (mut whole, stock) = bounded_grid_plan(1000., Some(square(0., 1000.)));
+        look(&mut whole, &stock);
+        assert!(whole.windows.is_empty());
         let all =
             crate::resources::with_memory_budget(u64::MAX, || whole.grid_for(&stock)).unwrap();
-        let (mut corner, _) = bounded_grid_plan(1000., Some(square(0., 1000.)));
-        corner.steer_where_stock_stands(Some([900., 900., 1000., 1000.]));
-        let part =
-            crate::resources::with_memory_budget(1 << 30, || corner.grid_for(&stock)).unwrap();
-        assert_eq!(part.c, all.c);
-        assert!(part.nx * part.ny < all.nx * all.ny / 50);
-        let cells = [(part.x0 - all.x0) / all.c, (part.y0 - all.y0) / all.c];
-        assert!(cells.iter().all(|k| (k - k.round()).abs() < 1e-6));
-        // A grid that fits as it is stays the same.
+        // Only two corners do: a grid on the same lattice over each.
+        whole.windows = vec![[900., 900., 1000., 1000.], [0., 0., 50., 50.]];
+        whole.position = [20., 20., 50.];
+        whole.choose_window();
+        assert_eq!(whole.at_window(), Some([0., 0., 50., 50.]));
+        for _ in 0..2 {
+            let part =
+                crate::resources::with_memory_budget(1 << 30, || whole.grid_for(&stock)).unwrap();
+            assert_eq!(part.c, all.c);
+            assert!(part.nx * part.ny < all.nx * all.ny / 50);
+            let cells = [(part.x0 - all.x0) / all.c, (part.y0 - all.y0) / all.c];
+            assert!(cells.iter().all(|k| (k - k.round()).abs() < 1e-6));
+            whole.window += 1;
+        }
+        // A blank whose grid fits has none.
         let (mut small, stock) = bounded_grid_plan(25., None);
-        let before = small.grid_for(&stock).unwrap();
-        small.steer_where_stock_stands(Some([0., 0., 1., 1.]));
-        assert_eq!(small.grid_for(&stock).unwrap(), before);
+        look(&mut small, &stock);
+        assert!(small.windows.is_empty());
+    }
+
+    #[test]
+    fn windows_hold_all_cells_with_room_round_them_and_never_overlap() {
+        let mut random = Random(7);
+        for round in 0..200 {
+            let size = [120, 90];
+            let around = [1 + round % 9, 1 + round % 5];
+            let cells: Vec<[usize; 2]> = (0..1 + round % 40)
+                .map(|_| size.map(|n| (random.next() * n as f64) as usize))
+                .collect();
+            let boxes = windows_of(cells.iter(), around, size);
+            for at in &cells {
+                let holds = |b: &&[usize; 4]| {
+                    (0..2).all(|k| {
+                        b[k] <= at[k].saturating_sub(around[k])
+                            && b[k + 2] >= (at[k] + around[k]).min(size[k] - 1)
+                    })
+                };
+                assert_eq!(boxes.iter().filter(holds).count(), 1);
+            }
+            for (i, a) in boxes.iter().enumerate() {
+                for b in &boxes[..i] {
+                    assert!((0..2).any(|k| a[k] > b[k + 2] || b[k] > a[k + 2]));
+                }
+            }
+        }
+        assert!(windows_of([].iter(), [1, 1], [5, 5]).is_empty());
     }
 
     #[test]
@@ -13174,6 +13467,7 @@ mod tests {
             let p = g.center(k);
             if (12. ..12.4).contains(&p[0]) && (3.3..3.7).contains(&p[1]) {
                 layer.cleared.set(k, f64::INFINITY);
+                layer.stock_above[k] = true;
                 crumb += 1;
             }
         }
