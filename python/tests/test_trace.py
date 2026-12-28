@@ -118,6 +118,37 @@ class TraceTest(unittest.TestCase):
                 list(sim.run_operations())
             self.assertEqual(sim.state.completed, 0)
 
+    def test_a_tip_goes_under_the_stock_only_as_far_as_is_allowed(self):
+        """An edge broken down to the bottom of a thin plate: the cutter's flank does it, and its tip hangs under."""
+        cutter = camlib.ChamferMill("v", diameter=6, angle=90, flute_length=4, overall_length=50)
+        tool = camlib.ToolAssembly("v", cutter, 25, 60, (camlib.HolderSection(25, 60, 10, 10),))
+        path = camlib.TracePath((-4, -0.5), (camlib.TraceLine((28, -0.5)),))
+
+        def run(**changes):
+            heights = dict(top_z_mm=0.8, depth_z_mm=-0.5, stepdown_mm=2, clearance_z_mm=8)
+            operation = replace(trace(tool, **heights, **changes), paths=(path,))
+            with Simulation(
+                stock=camlib.StockSpec((0, 0, 0), (24, 16, 0.8), 0.1),
+                tools=(tool,),
+                operations=(operation,),
+                revision="1",
+                initial_position_mm=(0, 0, 8),
+            ) as sim:
+                list(sim.run_operations())
+                return sim.state.volume()
+
+        for allowed in ({}, dict(allow_breakthrough_mm=0.4)):
+            with self.assertRaisesRegex(SimulationError, "stock bottom 0 by more than allow_breakthrough_mm"):
+                run(**allowed)
+        with self.assertRaisesRegex(SimulationError, "allow_breakthrough_mm -1 must be finite and not negative"):
+            run(allow_breakthrough_mm=-1)
+        # A chamfer of 0.8 mm along all 24 mm.
+        volume = run(allow_breakthrough_mm=0.5)
+        self.assertLessEqual(volume["removed_lower_mm3"], 24 * 0.8**2 / 2)
+        self.assertGreaterEqual(volume["removed_upper_mm3"], 24 * 0.8**2 / 2)
+        self.assertGreater(volume["removed_lower_mm3"], 5)
+        self.assertNotIn("allow_breakthrough_mm", trace(tool).to_dict())
+
 
 def step_chain():
     """East, a left turn north, a clockwise quarter arc to east, then east."""

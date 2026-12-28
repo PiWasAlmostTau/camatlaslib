@@ -73,6 +73,11 @@ pub struct TraceOperation {
     pub top_z_mm: f64,
     /// Final tool tip Z.
     pub depth_z_mm: f64,
+    /// How far under the stock's bottom the tip may go: that of a chamfer
+    /// cutter that breaks an edge there with its flank hangs under it.
+    /// Default 0. Like drilling's: nothing under the stock is checked for.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub allow_breakthrough_mm: f64,
     pub stepdown_mm: f64,
     pub clearance_z_mm: f64,
     pub feed_mm_min: f64,
@@ -105,6 +110,10 @@ pub struct TraceOperation {
     /// path has no pocket to fit a helix in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<crate::entry::PocketEntry>,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.
 }
 
 #[derive(Debug, Serialize)]
@@ -281,10 +290,18 @@ impl TracePlan {
                     ),
                 ),
                 (
-                    op.depth_z_mm < op.top_z_mm && op.depth_z_mm >= spec.min_mm[2],
+                    (0. ..=1e6).contains(&op.allow_breakthrough_mm),
                     format!(
-                        "depth_z_mm {} must be below top_z_mm {} and not below the stock bottom {}",
-                        op.depth_z_mm, op.top_z_mm, spec.min_mm[2]
+                        "allow_breakthrough_mm {} must be finite and not negative",
+                        op.allow_breakthrough_mm
+                    ),
+                ),
+                (
+                    op.depth_z_mm < op.top_z_mm
+                        && op.depth_z_mm >= spec.min_mm[2] - op.allow_breakthrough_mm,
+                    format!(
+                        "depth_z_mm {} must be below top_z_mm {} and not below the stock bottom {} by more than allow_breakthrough_mm {}",
+                        op.depth_z_mm, op.top_z_mm, spec.min_mm[2], op.allow_breakthrough_mm
                     ),
                 ),
                 (

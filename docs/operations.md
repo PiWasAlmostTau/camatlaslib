@@ -2232,6 +2232,10 @@ The tool center follows each path with no radius offset (text and logo
 engraving with a chamfer tool, edge breaks, slots along a path), or runs
 beside it with `side_offset` (below). Depth passes
 run from `top_z_mm` (at most the stock top) to the tool tip at `depth_z_mm`.
+A tip below the stock bottom is refused unless `allow_breakthrough_mm` (default
+0) allows that much: a chamfer cutter that breaks an edge near the bottom hangs
+its tip under it. What lies under the stock there (a table, parallels) is not
+checked for unless the job declares it.
 
 ```python
 from camlib import Trace, TracePath, TraceLine, TraceArc

@@ -36,7 +36,8 @@ The first two are on `fix/steering-grid-standing-stock`, the third on `fix/steer
 fourth on `fix/rapid-descents`, the fifth on `fix/flat-arcs`, the sixth on `fix/contact-proof`,
 the seventh on `fix/ring-windows`, the eighth on `fix/bull-nose`,
 the ninth on `fix/ramps-in-air`,
-the last on `fix/swarf-certificate`:
+the tenth on `fix/swarf-certificate`,
+the last on `fix/trace-breakthrough`:
 
 | What was wrong | What changed |
 |---|---|
@@ -50,6 +51,7 @@ the last on `fix/swarf-certificate`:
 | `Pocket`, `Contour` and `Facing` took no bull nose | they do, with rows no wider apart than its flat bottom and wall passes no wider than half of it; `Roughing` and `AdaptivePocket` still refuse one |
 | `Pocket`'s ramps start at `top_z_mm`, through air where an earlier operation has cut | where that is shorter, a ramp is made on a stretch of the pass where less stands, from there |
 | `Swarf` with a bull nose whose flank starts at the wall's foot takes many minutes | where one place of a move and the flank's end at another are as near a wall point, the certificate closes by one place for the whole cell, instead of halving it without end |
+| `Trace` refused every tip below the stock's bottom, so an edge there could not be broken | `allow_breakthrough_mm`, 0 by default, as drilling has it |
 
 ## Known and not fixed yet
 

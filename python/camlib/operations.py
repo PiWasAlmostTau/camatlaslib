@@ -3523,7 +3523,8 @@ class Trace:
     """Trace/engrave: the tool center follows paths at depth, no radius offset.
 
     Depth passes run from ``top_z_mm`` (at most the stock top) down to the
-    tool tip at ``depth_z_mm``. Use a chamfer (V) tool for engraving, or an end
+    tool tip at ``depth_z_mm``, at most ``allow_breakthrough_mm`` (0) under the
+    stock's bottom. Use a chamfer (V) tool for engraving, or an end
     mill for slots along a path. Heights as for the other operations.
 
     With ``side_offset`` (a ``TraceSideOffset``) a flat end mill runs beside
@@ -3556,12 +3557,15 @@ class Trace:
     feed_z_mm: float | None = None
     side_offset: object | None = None
     entry: object | None = field(default=None, kw_only=True)
+    allow_breakthrough_mm: float = field(default=0, kw_only=True)
 
     def __post_init__(self):
         object.__setattr__(self, "paths", tuple(self.paths))
 
     def to_dict(self):
         result = {field: getattr(self, field) for field in self.__dataclass_fields__}
+        if not self.allow_breakthrough_mm:
+            result.pop("allow_breakthrough_mm")
         result.update(
             kind="trace",
             tool=getattr(self.tool, "id", self.tool),

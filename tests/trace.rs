@@ -21,6 +21,7 @@ fn operation(paths: Vec<TracePath>) -> TraceOperation {
         paths,
         top_z_mm: m.stock.height().unwrap().max_mm[2],
         depth_z_mm: m.stock.height().unwrap().max_mm[2] - 1.5,
+        allow_breakthrough_mm: 0.,
         stepdown_mm: 0.6,
         clearance_z_mm: m.initial_position_mm[2],
         feed_mm_min: 400.,
