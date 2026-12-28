@@ -20,7 +20,8 @@ anywhere else goes in.
 
 About once a week, or when the original fixes something Atlas needs:
 
-1. Bring `main` up to the original (`upstream` is stevecad/camlib: git fetch upstream && git push origin upstream/main:main`).
+1. Bring `main` up to the original (`upstream` is stevecad/camlib:
+   `git fetch upstream && git push origin upstream/main:main`).
 2. Merge `main` into `atlas`. Where the original has fixed one of the bugs below its own way, take theirs and
    delete ours, here and in the list.
 3. Run the engine tests, the Python tests and the benchmark comparison (AGENTS.md has the commands).
