@@ -1197,6 +1197,7 @@ impl Costs<'_> {
         let rows = if op.slope_aware_stepover {
             match slope_raster_coordinates(
                 s.mesh,
+                s.slopes,
                 v,
                 low,
                 high,

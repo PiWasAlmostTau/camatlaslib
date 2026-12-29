@@ -1100,6 +1100,10 @@ pub struct WaterlineReport {
     /// over them), one entry per gap, with the levels it was found at. The
     /// toolpath is unchanged; this says what it leaves. Empty when none.
     pub unreached_material: Vec<WaterlineUnreached>,
+    /// Slivers of contours at the edge of the machining limits left out: too
+    /// short for a ramp inside the limits, or than a quarter of the radius.
+    #[serde(skip_serializing_if = "crate::finishing::Skipped::none")]
+    pub short_runs: crate::finishing::Skipped,
     /// Under a containment (#669, #784): the levels are contoured on the
     /// surface cut to this window, not on all of it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1697,7 +1701,7 @@ fn out_and_back(edges: &[Stroke], from: f64, to: f64, length: f64) -> Vec<Curve>
     // - mid) s / length` going out and at `to + (mid - to) s / length`
     // coming back.
     let back_z = |z: f64| to + (mid - to) * (from - z) / (from - mid);
-    let back: Vec<Curve> = out
+    let mut back: Vec<Curve> = out
         .iter()
         .rev()
         .map(|c| {
@@ -1709,6 +1713,13 @@ fn out_and_back(edges: &[Stroke], from: f64, to: f64, length: f64) -> Vec<Curve>
         })
         .collect();
     let mut curves = out;
+    // The way back starts exactly where the way out ends: `back_z` gives that
+    // height only to its rounding, and the stream refuses the smallest gap.
+    if let (Some(turn), Some(Curve::Line { start, .. })) =
+        (curves.last().map(|c| c.end()), back.first_mut())
+    {
+        *start = turn;
+    }
     curves.extend(back);
     if let Some(Curve::Line { end, .. }) = curves.last_mut() {
         end[2] = to;
@@ -2498,6 +2509,7 @@ impl WaterlinePlan {
             reach_proof: None,
             shadow_error_mm: None,
             unreached_material: vec![],
+            short_runs: Default::default(),
             contour_window: contour_window.as_ref().map(|(xy_mm, mesh)| ContourWindow {
                 xy_mm: *xy_mm,
                 facets: mesh.triangles.len(),
@@ -2924,13 +2936,44 @@ impl WaterlinePlan {
                 };
                 let mut closed = ring.clone();
                 closed.push(ring[0]);
+                // The machining limits cut the contour exactly, by the proof
+                // every move takes. (Judged at the samples below, a point had
+                // to stand half a sample spacing inside them: in a slot the
+                // ball nearly fills, whose centre has less room than that, a
+                // wall's contour came out in bits.)
+                let paths: Vec<Vec<Point>> = match &self.region_limits {
+                    None => vec![closed],
+                    Some(l) => {
+                        let strokes = closed
+                            .windows(2)
+                            .map(|w| Stroke::line(w[0], w[1]))
+                            .collect();
+                        let mut paths = vec![];
+                        for run in clip_flat_loops(vec![strokes], z, l, self.op.tolerance_mm)? {
+                            // A sliver where the contour grazes the edge of
+                            // the limits. A ramp onto a run too short for one
+                            // goes on along its contour (`contour_ramp`),
+                            // which here leaves the limits at the run's end.
+                            let length: f64 = run.iter().map(stroke_length).sum();
+                            let drop = self.op.settings().heights.feed - z;
+                            if !loop_is_closed(&run)
+                                && (length < self.radius / 4. || !self.run_ramp_fits(&run, drop))
+                            {
+                                self.report.short_runs.length_mm += length;
+                                self.report.short_runs.stretches += 1;
+                                continue;
+                            }
+                            paths.push(
+                                std::iter::once(run[0].a)
+                                    .chain(run.iter().map(|s| s.b))
+                                    .collect(),
+                            );
+                        }
+                        paths
+                    }
+                };
                 let spacing = self.radius / 4.;
-                let (surface, inflated, slope, region) = (
-                    &self.surface,
-                    self.inflated,
-                    self.limits,
-                    &self.region_limits,
-                );
+                let (surface, inflated, slope) = (&self.surface, self.inflated, self.limits);
                 // An in-between level keeps only the parts whose parent
                 // spacing along the surface was too wide: the greatest
                 // contact angle at the sample must satisfy
@@ -2963,84 +3006,84 @@ impl WaterlinePlan {
                             return Ok(false);
                         }
                     }
-                    // The cutter disk at this sample (and half a spacing
-                    // either way) inside the limits at this level.
-                    if let Some(l) = region
-                        && l.margin(p, z, true)? < spacing / 2.
-                    {
-                        return Ok(false);
-                    }
                     Ok(true)
                 };
-                let join = |mut runs: Vec<Vec<[f64; 2]>>| {
-                    if runs.len() >= 2
-                        && runs[0].first() == closed.first()
-                        && runs.last().unwrap().last() == closed.last()
-                    {
-                        // A run through the ring's start: join its two halves.
-                        let first = runs.remove(0);
-                        runs.last_mut().unwrap().extend(first.into_iter().skip(1));
+                let limited = depth > 0 && (slope.is_some() || self.region_limits.is_some());
+                let sampled = slope.is_some() || keep_below.is_finite();
+                for path in paths {
+                    let closed = path.first() == path.last();
+                    let whole_path = |loops: &mut Vec<(usize, Vec<Stroke>)>| {
+                        let strokes = path.windows(2).map(|w| Stroke::line(w[0], w[1]));
+                        loops.push((owner, strokes.collect()));
+                    };
+                    if !sampled {
+                        whole_path(&mut loops);
+                        continue;
                     }
-                    runs
-                };
-                let limited = depth > 0 && (slope.is_some() || region.is_some());
-                let runs = if limited {
-                    // An in-between level under limits (#46): within each
-                    // run the limits allow, the fragments the scallop rule
-                    // keeps are cut as one piece across short gaps.
-                    let mut runs = vec![];
-                    for run in join(crate::finishing::filter_runs(
-                        vec![closed.clone()],
-                        spacing,
-                        |p| keep(p, false),
-                    )?) {
-                        let kept =
-                            crate::finishing::filter_runs(vec![run.clone()], spacing, |p| {
-                                keep(p, true)
-                            })?;
-                        match bridge_open(&run, &kept, BRIDGE_RADII * self.radius) {
-                            Some(piece) => runs.push(piece),
-                            None => runs.extend(kept),
+                    let join = |mut runs: Vec<Vec<[f64; 2]>>| {
+                        if closed
+                            && runs.len() >= 2
+                            && runs[0].first() == path.first()
+                            && runs.last().unwrap().last() == path.last()
+                        {
+                            // A run through the ring's start: join its two halves.
+                            let first = runs.remove(0);
+                            runs.last_mut().unwrap().extend(first.into_iter().skip(1));
                         }
+                        runs
+                    };
+                    let runs = if limited {
+                        // An in-between level under limits (#46): within each
+                        // run the limits allow, the fragments the scallop rule
+                        // keeps are cut as one piece across short gaps.
+                        let mut runs = vec![];
+                        for run in join(crate::finishing::filter_runs(
+                            vec![path.clone()],
+                            spacing,
+                            |p| keep(p, false),
+                        )?) {
+                            let kept =
+                                crate::finishing::filter_runs(vec![run.clone()], spacing, |p| {
+                                    keep(p, true)
+                                })?;
+                            match bridge_open(&run, &kept, BRIDGE_RADII * self.radius) {
+                                Some(piece) => runs.push(piece),
+                                None => runs.extend(kept),
+                            }
+                        }
+                        runs
+                    } else {
+                        crate::finishing::filter_runs(vec![path.clone()], spacing, |p| {
+                            keep(p, true)
+                        })?
+                    };
+                    let whole = runs.len() == 1
+                        && runs[0].first() == path.first()
+                        && runs[0].last() == path.last();
+                    // An in-between level that keeps the contour in fragments
+                    // with only short gaps between them cuts it whole (#46):
+                    // one closed loop the level above links to, not a retract
+                    // and an entry per fragment. Never where slope or region
+                    // limits cut the contour: those parts must stay uncut.
+                    let bridged = !whole
+                        && depth > 0
+                        && !limited
+                        && runs_bridge(&ring, &runs, BRIDGE_RADII * self.radius);
+                    if whole || bridged {
+                        // Entirely within the limits: keep the original contour.
+                        whole_path(&mut loops);
+                        continue;
                     }
-                    runs
-                } else {
-                    crate::finishing::filter_runs(vec![closed.clone()], spacing, |p| keep(p, true))?
-                };
-                let whole = runs.len() == 1
-                    && runs[0].first() == closed.first()
-                    && runs[0].last() == closed.last();
-                // An in-between level that keeps the contour in fragments
-                // with only short gaps between them cuts it whole (#46):
-                // one closed loop the level above links to, not a retract
-                // and an entry per fragment. Never where slope or region
-                // limits cut the contour: those parts must stay uncut.
-                let bridged = !whole
-                    && depth > 0
-                    && slope.is_none()
-                    && region.is_none()
-                    && runs_bridge(&ring, &runs, BRIDGE_RADII * self.radius);
-                if whole || bridged {
-                    // Entirely within the limits: keep the original contour.
-                    loops.push((
-                        owner,
-                        ring.iter()
-                            .zip(ring.iter().cycle().skip(1))
-                            .take(ring.len())
-                            .map(|(a, b)| Stroke::line(*a, *b))
-                            .collect(),
-                    ));
-                    continue;
+                    let runs = if limited { runs } else { join(runs) };
+                    loops.extend(runs.into_iter().map(|run| {
+                        (
+                            owner,
+                            run.windows(2)
+                                .map(|w| Stroke::line(w[0], w[1]))
+                                .collect::<Vec<_>>(),
+                        )
+                    }));
                 }
-                let runs = if limited { runs } else { join(runs) };
-                loops.extend(runs.into_iter().map(|run| {
-                    (
-                        owner,
-                        run.windows(2)
-                            .map(|w| Stroke::line(w[0], w[1]))
-                            .collect::<Vec<_>>(),
-                    )
-                }));
             }
             let work = sum(work, slope_work);
             cancelled(cancel)?;
@@ -3974,7 +4017,8 @@ impl WaterlinePlan {
         let total: f64 = edges.iter().map(stroke_length).sum();
         let run_length: f64 = run.iter().map(stroke_length).sum();
         let (s, q) = nearest_on_loop(&edges, start);
-        // The run's points are samples of this contour (`filter_runs`).
+        // The run's points lie on this contour (`filter_runs`,
+        // `clip_flat_loops`).
         if (q[0] - start[0]).hypot(q[1] - start[1]) > 1e-6 {
             return Err(format!(
                 "waterline operation {}: the open run at level Z{to} starting at ({:.4}, {:.4}) does not lie on its contour; this is a planner defect, please report it",
@@ -4436,7 +4480,7 @@ fn stitch_clipped_runs(
     runs
 }
 
-/// Clip flat and bull-nose waterline loops to `limits` (`docs/operations.md`):
+/// Clip waterline loops to `limits` (`docs/operations.md`):
 /// stretches whose cutter is not proven inside the limits are left out and the
 /// rest is cut as separate runs. Wholly-allowed loops stay closed with their
 /// original strokes and arcs intact.
@@ -5394,6 +5438,27 @@ mod entry_tests {
             assert_eq!(lap_height(from, to, laps, laps), to);
             for i in 0..laps {
                 assert!(lap_height(from, to, i, laps) > lap_height(from, to, i + 1, laps));
+            }
+        }
+    }
+    #[test]
+    fn a_ramp_out_and_back_has_no_gap_where_it_turns() {
+        // The stream takes a move only where the last one ended, to the bit.
+        // The turn's height came out one rounding apart on the two ways for
+        // some heights, and the whole operation was refused.
+        let edges = [
+            Stroke::line([0., 0.], [0.7, 0.]),
+            Stroke::line([0.7, 0.], [1.9, 0.4]),
+            Stroke::line([1.9, 0.4], [3., 1.]),
+        ];
+        for k in 0..2000 {
+            let from = 7.3 - 0.0137 * k as f64;
+            let to = from - 0.1 - 0.0003 * k as f64;
+            let curves = out_and_back(&edges, from, to, 2.3);
+            assert_eq!(curves[0].start(), [0., 0., from]);
+            assert_eq!(curves.last().unwrap().end(), [0., 0., to]);
+            for w in curves.windows(2) {
+                assert_eq!(w[0].end(), w[1].start(), "from {from} to {to}");
             }
         }
     }

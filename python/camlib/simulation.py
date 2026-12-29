@@ -2590,6 +2590,15 @@ class Simulation:
                         # leaves standing (#545): a notch or slot narrower
                         # than the cutter, named with where and how much.
                         warnings.warn(str(left["message"]), CamWarning, stacklevel=2)
+                    if unentered := data["report"].get("unentered_passes"):
+                        # `leave_unentered`: passes that no entry reaches.
+                        length = sum(p["length_mm"] for p in unentered)
+                        warnings.warn(
+                            f"operation {active!r} left out {len(unentered)} pass(es), {length:.1f} mm in all, that no "
+                            f"entry reaches; what they would have cut stays. The first: {unentered[0]['why']}",
+                            CamWarning,
+                            stacklevel=2,
+                        )
                     active, completed_operations = None, completed_operations + 1
                 elif data["stage"] == "events":
                     # Mid-operation events (a dwell at the bottom of a hole),

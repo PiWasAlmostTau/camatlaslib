@@ -199,9 +199,19 @@ fn raster_coordinate(
 /// Why rows spaced by the slope across them are refused: the part is too steep.
 const ROWS_TOO_CLOSE: &str = "slope-aware parallel stepover falls below the planning tolerance; use a separate steep-area operation";
 
+/// How far (radians) past the slope limits a facet still counts: rounding in
+/// a contact's slope and in the facet's own must not part the two.
+const SLOPE_ROUNDING: f64 = 1e-6;
+
+/// Where the rows of a raster lie (along `normal`), no farther apart than
+/// `step` along any facet they cut. With slope limits (`slopes`, radians) a
+/// facet outside them is not cut: the slope of a contact inside a facet is the
+/// facet's own, so a wall left to another operation does not draw the rows
+/// beside it together.
 #[allow(clippy::too_many_arguments)]
 fn slope_raster_coordinates(
     mesh: &SurfaceMesh,
+    slopes: Option<(f64, f64)>,
     normal: [f64; 2],
     start: f64,
     end: f64,
@@ -223,6 +233,14 @@ fn slope_raster_coordinates(
         let nz = (u[0] * v[1] - u[1] * v[0]).abs();
         if nz == 0. {
             continue; // A vertical facet spans no area in plan.
+        }
+        if let Some((from, to)) = slopes {
+            let nx = u[1] * v[2] - u[2] * v[1];
+            let ny = u[2] * v[0] - u[0] * v[2];
+            let slope = metallic::atan2(metallic::hypot(nx, ny), nz);
+            if slope < from - SLOPE_ROUNDING || slope > to + SLOPE_ROUNDING {
+                continue;
+            }
         }
         // The facet normal's component across the rows (along `normal`),
         // and the facet's extent that way. Along an axis, `normal` is a unit
@@ -300,6 +318,7 @@ mod spacing_tests {
         };
         let rows = slope_raster_coordinates(
             &mesh,
+            None,
             [0., 1.],
             0.,
             1.,
@@ -328,8 +347,8 @@ mod spacing_tests {
             surface_error_mm: 0.,
             source: serde_json::Value::Null,
         };
-        let rows =
-            slope_raster_coordinates(&mesh, [0., 1.], 0., 20., 1., 1., 1e-5, &cancel).unwrap();
+        let rows = slope_raster_coordinates(&mesh, None, [0., 1.], 0., 20., 1., 1., 1e-5, &cancel)
+            .unwrap();
         assert_eq!(&rows[..2], &[0., 1.]);
         assert_eq!(rows.last(), Some(&20.));
         let narrow = 1. / 2f64.sqrt();
@@ -337,7 +356,7 @@ mod spacing_tests {
             assert!(pair[1] - pair[0] <= narrow + 1e-12, "{pair:?}");
         }
         let along =
-            slope_raster_coordinates(&mesh, [1., 0.], 0., 2., 1., 1., 1e-5, &cancel).unwrap();
+            slope_raster_coordinates(&mesh, None, [1., 0.], 0., 2., 1., 1., 1e-5, &cancel).unwrap();
         assert_eq!(along, vec![0., 1., 2.]);
     }
 }
@@ -548,6 +567,12 @@ pub struct ParallelOperation<G = SurfaceMesh> {
     /// `empty_cut_mm`; false keeps every pass whole. See `air_runs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omit_empty_cuts: Option<bool>,
+    /// Leave out a pass that no entry reaches (`plan_entry`, `retake_pass`)
+    /// and name it in the report (`unentered_passes`), in place of refusing
+    /// the operation. The cutter is plunged into stock no more than without
+    /// it, and what the pass would have cut stays.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub leave_unentered: bool,
     /// Scallop: climb (None or `climb`) or conventional milling with a
     /// clockwise spindle, the stock still to cut on the cutter's right or
     /// left (#618). A raster whose angle is chosen (`pass_angle_deg` auto)
@@ -990,6 +1015,13 @@ pub(crate) fn air_runs(
     })
 }
 
+/// How far apart, at most, a pencil pass is judged against the limits. A
+/// sample is kept half a spacing inside them, and there is one pass along a
+/// crease, with none beside it to cut what that leaves: a quarter of a 5 mm
+/// ball's radius lost 0.6 mm at each end, or the whole pass where it ran
+/// nearer than that along the containment's edge.
+const CREASE_SAMPLE_MM: f64 = 0.1;
+
 /// Split XY passes into the runs whose samples (at most `spacing` apart)
 /// satisfy `keep`; each run is cut as its own pass.
 pub(crate) fn filter_runs(
@@ -1105,7 +1137,7 @@ pub struct Skipped {
     pub stretches: usize,
 }
 impl Skipped {
-    fn none(&self) -> bool {
+    pub(crate) fn none(&self) -> bool {
         self.stretches == 0
     }
 }
@@ -1210,6 +1242,7 @@ impl<G> ParallelOperation<G> {
             contain_by: self.contain_by,
             entry: self.entry,
             omit_empty_cuts: self.omit_empty_cuts,
+            leave_unentered: self.leave_unentered,
             cutting_sense: self.cutting_sense,
             id: self.id,
             tool: self.tool,
@@ -1348,6 +1381,9 @@ pub struct ParallelReport {
     /// end.
     #[serde(skip_serializing_if = "no_entries")]
     pub retaken_passes: usize,
+    /// Passes left out because no entry reaches them (`leave_unentered`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unentered_passes: Vec<Unentered>,
     /// The most stock an entry plunge was let through where the stock
     /// cells cannot tell stock from the part: a cell whose upper bound is no
     /// higher than the part's highest point within it (stock finished to
@@ -1390,6 +1426,17 @@ pub struct ParallelReport {
     pub empty_cut_mm: f64,
     #[serde(skip_serializing_if = "no_entries")]
     pub empty_cut_stretches: usize,
+}
+/// A pass left out because no entry reaches it (`leave_unentered`).
+#[derive(Clone, Debug, Serialize)]
+pub struct Unentered {
+    /// The tool's tip at the pass's ends.
+    pub from_mm: Vec3,
+    pub to_mm: Vec3,
+    /// Along the pass, on the part.
+    pub length_mm: f64,
+    /// The refusal the operation gives without `leave_unentered`.
+    pub why: String,
 }
 fn no_length(x: &f64) -> bool {
     *x == 0.
@@ -1875,6 +1922,9 @@ impl ParallelPlan {
                 "slope_boundary_pass needs slope_to_deg below 90: it runs along the curve where the slope is slope_to_deg".into(),
             );
         }
+        if op.leave_unentered && op.entry.is_none() {
+            return Err("leave_unentered leaves out the passes the declared entry cannot reach: declare entry=RampEntry(...)".into());
+        }
         if op.fit_helices && !op.fit_arcs {
             return Err("fit_helices needs fit_arcs: helices are fitted where arcs are".into());
         }
@@ -1987,6 +2037,7 @@ impl ParallelPlan {
             } else {
                 slope_raster_coordinates(
                     mesh,
+                    limits,
                     normal,
                     cross_low,
                     cross_high,
@@ -2188,6 +2239,7 @@ impl ParallelPlan {
                 inflated,
                 min_angle_deg.to_radians(),
                 op.path_error_mm,
+                op.path_error_mm + mesh.surface_error_mm,
                 &mut slope_work,
                 cancel,
             )?;
@@ -2374,6 +2426,8 @@ impl ParallelPlan {
         let rows = if limited {
             let spacing = if op.stepover_mm > 0. {
                 (op.stepover_mm / 2.).min(radius / 4.)
+            } else if matches!(op.pattern, FinishPattern::Pencil { .. }) {
+                (radius / 4.).min(CREASE_SAMPLE_MM)
             } else {
                 radius / 4.
             };
@@ -2538,6 +2592,7 @@ impl ParallelPlan {
             lead_in_ramps: 0,
             side_entries: 0,
             retaken_passes: 0,
+            unentered_passes: vec![],
             max_admitted_plunge_mm: 0.,
             path_error_mm: op.path_error_mm,
             safety_margin_mm: op.safety_margin_mm,
@@ -2627,7 +2682,7 @@ impl ParallelPlan {
     /// pattern's passes) done of those planned.
     pub fn progress(&self) -> crate::progress::Planned {
         crate::progress::Planned::Passes {
-            done: self.report.rows_completed,
+            done: self.report.rows_completed + self.report.unentered_passes.len(),
             total: self.report.rows,
         }
     }
@@ -3033,6 +3088,8 @@ impl ParallelPlan {
     ///   choice of cut, made where the other course was to refuse the job
     ///   (a fill pass along a ridge, which has uncut surface on neither
     ///   side, has no sense to lose).
+    /// - So is a stretch of a raster's row that limits cut out, where the rows
+    ///   are cut to and fro.
     ///
     /// Both are counted (`retaken_passes`). Passes whose start or direction
     /// the caller gave (a projected path, a spiral, a spoke, a morphed
@@ -3043,12 +3100,14 @@ impl ParallelPlan {
         work: &mut SurfaceWork,
         cancel: &impl CancelSignal,
     ) -> Result<bool, String> {
-        let free = matches!(
-            self.op.pattern,
+        let free = match self.op.pattern {
             FinishPattern::Scallop
-                | FinishPattern::ScallopIntrinsic
-                | FinishPattern::Geodesic { .. }
-        );
+            | FinishPattern::ScallopIntrinsic
+            | FinishPattern::Geodesic { .. } => true,
+            // Rows cut to and fro have no sense to lose.
+            FinishPattern::Raster => !self.op.one_way,
+            _ => false,
+        };
         if !free || self.passes.is_empty() {
             return Ok(false);
         }
@@ -3084,6 +3143,38 @@ impl ParallelPlan {
         self.passes[self.row] = given;
         self.setup_pass(cancel)?;
         Ok(false)
+    }
+    /// Go on to the next pass without this one, which no entry reaches
+    /// (`refusal`), and say so in the report. An operation that would cut
+    /// nothing at all is refused.
+    fn leave_pass(&mut self, refusal: String) -> Result<(), String> {
+        let tip = |v: Vec3| [v[0], v[1], v[2] - self.tip_offset];
+        let left = Unentered {
+            from_mm: tip(self.start),
+            to_mm: tip(self.end),
+            length_mm: self
+                .vertices
+                .windows(2)
+                .map(|w| {
+                    metallic::hypot(
+                        metallic::hypot(w[1][0] - w[0][0], w[1][1] - w[0][1]),
+                        w[1][2] - w[0][2],
+                    )
+                })
+                .sum(),
+            why: refusal,
+        };
+        self.ramp.clear();
+        self.report.unentered_passes.push(left);
+        if self.report.unentered_passes.len() == self.report.rows {
+            let first = &self.report.unentered_passes[0].why;
+            return Err(format!(
+                "{first}; no other pass of the operation can be entered either"
+            ));
+        }
+        // On to the next pass, or up to the clearance height after the last.
+        self.phase = Phase::Rise;
+        Ok(())
     }
     /// The rules every move follows, and this thread's view of them.
     fn rules(&self) -> Rules<'_> {
@@ -3691,7 +3782,12 @@ impl ParallelPlan {
                     if let Err(refusal) = self.plan_entry(stock, &mut work, cancel)
                         && !self.retake_pass(stock, &mut work, cancel)?
                     {
-                        return Err(refusal);
+                        if !self.op.leave_unentered || cancel.is_cancelled() {
+                            return Err(refusal);
+                        }
+                        self.report.work = work;
+                        self.leave_pass(refusal)?;
+                        continue;
                     }
                     self.report.work = work;
                     // Travel at the current rapid height.

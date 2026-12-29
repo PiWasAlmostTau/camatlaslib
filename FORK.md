@@ -37,7 +37,8 @@ fourth on `fix/rapid-descents`, the fifth on `fix/flat-arcs`, the sixth on `fix/
 the seventh on `fix/ring-windows`, the eighth on `fix/bull-nose`,
 the ninth on `fix/ramps-in-air`,
 the tenth on `fix/swarf-certificate`,
-the last on `fix/trace-breakthrough`:
+the eleventh on `fix/trace-breakthrough`,
+the rest on `fix/finishing-gaps`:
 
 | What was wrong | What changed |
 |---|---|
@@ -52,6 +53,12 @@ the last on `fix/trace-breakthrough`:
 | `Pocket`'s ramps start at `top_z_mm`, through air where an earlier operation has cut | where that is shorter, a ramp is made on a stretch of the pass where less stands, from there |
 | `Swarf` with a bull nose whose flank starts at the wall's foot takes many minutes | where one place of a move and the flank's end at another are as near a wall point, the certificate closes by one place for the whole cell, instead of halving it without end |
 | `Trace` refused every tip below the stock's bottom, so an edge there could not be broken | `allow_breakthrough_mm`, 0 by default, as drilling has it |
+| `Pencil` leaves gaps of millimetres along a fillet the ball just fits | on a fillet's facets the contact goes over in several small steps, not one: they are taken together over the travel in which one pass leaves about the errors allowed |
+| `Pencil` stops short of a containment's edge by an eighth of the ball's radius, or is left out where it runs nearer than that along it | it is judged every 0.1 mm |
+| `slope_aware_stepover` heeds walls outside the slope limits: rows nine times as long, or refused | only facets within the limits count |
+| `Waterline` in a slot the ball nearly fills comes out in bits, with the wall between them left and a ramp into each; on any wall its passes stop up to a quarter radius short of the containment | its contours are cut at the containment and the avoid areas exactly, not at samples a quarter radius apart |
+| `Waterline` refused with "stream motion has invalid attribution" | the two halves of a ramp out and back meet at the same height to the last bit |
+| one pass whose ramp has no room refuses the whole operation | a raster's row is tried from its other end; `leave_unentered`, off by default, leaves out a pass no entry reaches and reports it |
 
 ## Known and not fixed yet
 
@@ -65,9 +72,12 @@ Worst first, as Atlas meets them:
    whole block.
 4. `Roughing` and `AdaptivePocket` take no bull nose. What one cut is not known to later proofs: a pocket or a wall
    deeper than its flutes is refused.
-5. `Waterline` with `slope_from_deg` leaves gaps along a vertical wall; two refusals on other shapes.
+5. `Waterline` judges slope limits every quarter radius along a contour, so it can stop that much short of them.
+   How much it ramps between levels on open walls is not looked into yet.
 6. `Scallop` can take minutes. A panic was seen once and has not been reproduced.
 7. `Pocket` fails to offset some valid outlines.
 8. `Trace` lifts to the top between levels in the same place.
 9. A `Pocket` open to the stock's edge with a `RampEntry` can be refused with "planner defect: the ramp entry ... does
    not show the path". The original does it too.
+10. `Pencil` joins or loses two creases closer together than its samples, unless `sample_mm` is finer. So does the
+    original.

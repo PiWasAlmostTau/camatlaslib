@@ -251,9 +251,29 @@ pub(crate) struct Refined {
     pub unrefined: usize,
 }
 
+/// How far the ball's centre may travel, in units of the leave allowed, while
+/// its contact turns, for the turn to count as a crease (`crossing`). A ball
+/// rolling through a hollow whose radius is `g` larger than its own moves its
+/// centre along an arc of radius `g`. One pass through the middle of a turn
+/// `t` leaves `g (1 - cos(t / 2))` at its ends, about `travel * t / 8`. At
+/// the turn into an upright wall, a right angle, that is the leave when the
+/// travel is `16 / pi` of it.
+const FIT_TRAVEL: f64 = 16. / std::f64::consts::PI;
+/// The least share of the turn over three times that travel which falls within it,
+/// for the turn to be over. Rolling on evenly gives a third, a turn
+/// that is over all of it.
+const FIT_SHARE: f64 = 0.75;
+
 /// Where a crease crosses the segment `a..b` (samples `sa`, `sb` at its
 /// ends), or None when the contact normals at its ends differ by less than
 /// `min_angle` or what lies between them is a convex edge or a smooth turn.
+///
+/// A fillet the ball just fits is a crease too: one pass cuts it. On its
+/// facets the contact does not jump from one side to the other but goes over
+/// in several steps, each perhaps less than `min_angle`, while the centre
+/// travels a few hundredths of a millimetre. So where the turn at the place
+/// found is too small, it is measured over the travel in which one pass
+/// leaves no more than `leave` (`FIT_TRAVEL`).
 #[allow(clippy::too_many_arguments)]
 fn crossing(
     surface: &PreparedSurface,
@@ -264,6 +284,7 @@ fn crossing(
     radius: f64,
     min_angle: f64,
     locate: f64,
+    leave: f64,
     work: &mut SurfaceWork,
     cancel: &impl CancelSignal,
 ) -> Result<Option<Found>, String> {
@@ -293,12 +314,36 @@ fn crossing(
             .sum::<f64>()
     };
     // The machining base is a limit, not part of the part.
-    if sp.base
-        || sq.base
-        || angle(sp.n, sq.n) < min_angle
-        || rise(&sp, &sq).max(rise(&sq, &sp)) <= locate
-    {
-        return Ok(None); // convex edge or smooth turn: no crease here
+    let turns = |from: &Sample, to: &Sample| {
+        !from.base
+            && !to.base
+            && angle(from.n, to.n) >= min_angle
+            && rise(from, to).max(rise(to, from)) > locate
+    };
+    if !turns(&sp, &sq) {
+        let x = [(p[0] + q[0]) / 2., (p[1] + q[1]) / 2.];
+        // Straight across the crease, the way the normals differ in plan: the
+        // segment itself may run nearly along it, and its travel says nothing.
+        let across = [sa.n[0] - sb.n[0], sa.n[1] - sb.n[1]];
+        let length = across[0].hypot(across[1]);
+        if length <= f64::EPSILON {
+            return Ok(None);
+        }
+        let half = 0.5 * FIT_TRAVEL * leave / length;
+        let mut at = |along: f64| -> Result<Sample, String> {
+            let p = std::array::from_fn(|k| x[k] + along * across[k]);
+            sample(surface, p, radius, work, cancel)
+        };
+        let (before, after) = (at(-half)?, at(half)?);
+        if !turns(&before, &after) {
+            return Ok(None); // a convex edge or a smooth turn: no crease here
+        }
+        // The turn has to be over in that travel. Rolling through a wider
+        // fillet the ball turns on at the same rate beyond it, and one pass
+        // would leave more than `leave`.
+        let (wider, still) = (at(-3. * half)?, at(3. * half)?);
+        let over = angle(before.n, after.n) >= FIT_SHARE * angle(wider.n, still.n);
+        return Ok(over.then_some(Found { at: x, push: None }));
     }
     // Beside a wall the ball-center height jumps: the point is the one on
     // the low side, to be pushed off the wall (along the high side's
@@ -346,6 +391,7 @@ pub(crate) fn creases(
     radius: f64,
     min_angle: f64,
     locate: f64,
+    leave: f64,
     work: &mut SurfaceWork,
     cancel: &impl CancelSignal,
 ) -> Result<(Chains, Refined), String> {
@@ -406,6 +452,7 @@ pub(crate) fn creases(
                     radius,
                     min_angle,
                     locate,
+                    leave,
                     work,
                     cancel,
                 )? {
@@ -413,6 +460,79 @@ pub(crate) fn creases(
                 }
             }
         }
+    }
+    // A grid point in the middle of a turn that takes a few hundredths of a
+    // millimetre (`crossing`) is on neither side: every edge round it finds
+    // the crease, and the chain would end in a loop round the point. It goes
+    // to the side of the neighbour whose contact is most like its own, and
+    // the crossings toward that side are none.
+    let mut none = vec![];
+    for k in 0..nx * ny {
+        let (i, j) = (k % nx, k / nx);
+        let round: Vec<(usize, (usize, bool))> = [
+            (i + 1 < nx).then(|| (k + 1, (k, true))),
+            (i > 0).then(|| (k - 1, (k - 1, true))),
+            (j + 1 < ny).then(|| (k + nx, (k, false))),
+            (j > 0).then(|| (k - nx, (k - nx, false))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let near = |edge: &(usize, bool)| {
+            crossings.get(edge).is_some_and(|c| {
+                let p = at(i, j);
+                (c[0] - p[0]).hypot(c[1] - p[1]) < spacing / 2.
+            })
+        };
+        if round.iter().filter(|(_, edge)| near(edge)).count() < 2 {
+            continue;
+        }
+        let Some(&(like, _)) = round
+            .iter()
+            .min_by(|a, b| angle(grid[k].n, grid[a.0].n).total_cmp(&angle(grid[k].n, grid[b.0].n)))
+        else {
+            continue;
+        };
+        // Only where the whole turn, from that side to the farthest from it,
+        // is over within the travel of one crease: a point on a narrow floor
+        // between two creases has crossings all round it too, and both stay.
+        let (from, to) = (&grid[like], {
+            let far = round
+                .iter()
+                .filter(|(_, edge)| near(edge))
+                .max_by(|a, b| {
+                    angle(grid[like].n, grid[a.0].n).total_cmp(&angle(grid[like].n, grid[b.0].n))
+                })
+                .map_or(like, |&(m, _)| m);
+            &grid[far]
+        });
+        let across = [from.n[0] - to.n[0], from.n[1] - to.n[1]];
+        let length = across[0].hypot(across[1]);
+        if length <= f64::EPSILON {
+            continue;
+        }
+        let p = at(i, j);
+        let reach = FIT_TRAVEL * leave / length;
+        let side = |s: f64| [p[0] + s * across[0], p[1] + s * across[1]];
+        let (one, other) = (
+            sample(surface, side(reach), radius, work, cancel)?,
+            sample(surface, side(-reach), radius, work, cancel)?,
+        );
+        // The ball rests against a wall on the side it leans to.
+        let within =
+            |a: &Sample, b: &Sample| angle(a.n, from.n) < min_angle && angle(b.n, to.n) < min_angle;
+        if !within(&one, &other) && !within(&other, &one) {
+            continue;
+        }
+        none.extend(
+            round
+                .iter()
+                .filter(|(m, edge)| near(edge) && angle(grid[*m].n, grid[like].n) < min_angle)
+                .map(|(_, edge)| *edge),
+        );
+    }
+    for edge in none {
+        crossings.remove(&edge);
     }
     let mut made = Refined::default();
     let mut chains = link(&crossings, nx, ny);
@@ -444,7 +564,7 @@ pub(crate) fn creases(
                     sample(surface, q, radius, work, cancel)?,
                 );
                 let found = crossing(
-                    surface, p, q, &sp, &sq, radius, min_angle, locate, work, cancel,
+                    surface, p, q, &sp, &sq, radius, min_angle, locate, leave, work, cancel,
                 )?;
                 let Some(found) = found else {
                     made.unrefined += 1;
@@ -902,6 +1022,7 @@ mod tests {
                 2.,
                 20f64.to_radians(),
                 locate,
+                locate,
                 &mut work,
                 &cancel,
             )
@@ -1089,6 +1210,7 @@ mod tests {
             2.,
             20f64.to_radians(),
             0.001,
+            0.001,
             &mut work,
             &cancel,
         )
@@ -1107,6 +1229,105 @@ mod tests {
             (lengths[0] - (32. + std::f64::consts::TAU * 2.)).abs() < 0.5,
             "{lengths:?}"
         );
+    }
+
+    /// A round dish about the origin: a floor out to 12 mm, a fillet of
+    /// radius `fillet`, and a wall leaning 15 degrees out. Every vertex is on
+    /// the true surface, so the facets stand up to `error` inside it.
+    fn dish(fillet: f64, facet: f64) -> (SurfaceMesh, f64) {
+        let turn = 75f64.to_radians();
+        let steps = (turn * fillet / facet).ceil() as usize;
+        let mut profile = vec![[6., 0.], [12., 0.]];
+        for k in 1..=steps {
+            let t = turn * k as f64 / steps as f64;
+            profile.push([12. + fillet * t.sin(), fillet * (1. - t.cos())]);
+        }
+        let top = *profile.last().unwrap();
+        profile.push([top[0] + 8. / turn.tan(), top[1] + 8.]);
+        let n = (std::f64::consts::TAU * 12. / facet).ceil() as usize;
+        let at = |k: usize, p: [f64; 2]| {
+            let t = std::f64::consts::TAU * (k % n) as f64 / n as f64;
+            [p[0] * t.cos(), p[0] * t.sin(), p[1]]
+        };
+        let mut triangles = vec![];
+        for k in 0..n {
+            triangles.push([[0., 0., 0.], at(k, profile[0]), at(k + 1, profile[0])]);
+            for w in profile.windows(2) {
+                let (a, b, c, d) = (at(k, w[0]), at(k, w[1]), at(k + 1, w[1]), at(k + 1, w[0]));
+                triangles.push([a, b, c]);
+                triangles.push([a, c, d]);
+            }
+        }
+        // The sagitta of a facet along the fillet and of one round the dish.
+        let error = facet * facet / 8. * (1. / fillet + 1. / 12.);
+        let mesh = SurfaceMesh {
+            version: 1,
+            units: "mm".into(),
+            triangles: std::sync::Arc::new(triangles),
+            surface_error_mm: error,
+            source: serde_json::Value::Null,
+        };
+        (mesh, error)
+    }
+
+    /// The crease under a ball of radius `radius` in the dish, and its error.
+    fn dish_creases(fillet: f64, radius: f64) -> (Chains, f64) {
+        dish_creases_with(fillet, radius, 0.)
+    }
+    /// `dish_creases`, the mesh's error stated no smaller than `least`.
+    fn dish_creases_with(fillet: f64, radius: f64, least: f64) -> (Chains, f64) {
+        let cancel = AtomicBool::new(false);
+        let (mesh, error) = dish(fillet, 0.8);
+        let error = error.max(least);
+        let surface = mesh.prepare(-1., 1e-5, &cancel).unwrap();
+        let mut work = SurfaceWork::default();
+        let (chains, _) = creases(
+            &surface,
+            [-20., -20.],
+            [20., 20.],
+            0.45,
+            radius + error + 0.005,
+            20f64.to_radians(),
+            0.005,
+            0.005 + error,
+            &mut work,
+            &cancel,
+        )
+        .unwrap();
+        (chains, error)
+    }
+
+    #[test]
+    fn a_fillet_the_ball_just_fits_is_one_unbroken_crease() {
+        // On the fillet's facets the contact goes over from the floor to the
+        // wall in steps of less than the least angle, within a few hundredths
+        // of a millimetre: taken for a smooth turn at some grid edges, the
+        // crease came out in pieces with gaps of millimetres between them.
+        for fillet in [5., 5.02, 5.05] {
+            let (chains, _) = dish_creases(fillet, 5.);
+            assert_eq!(chains.len(), 1, "{fillet}: {} chains", chains.len());
+            let chain = &chains[0];
+            assert_eq!(chain.first(), chain.last(), "{fillet}");
+            for p in chain {
+                // The ball's centre stands over the floor's edge.
+                let r = p[0].hypot(p[1]);
+                assert!((r - 12.).abs() < 0.2, "{fillet}: {r}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fillet_a_millimetre_wider_than_the_ball_is_no_crease_on_a_coarse_mesh() {
+        // The travel a crease is found over grows with the mesh's error: at
+        // 0.05 mm the ball turns 20 degrees in it here, and rolls on.
+        let (chains, _) = dish_creases_with(6., 5., 0.05);
+        assert!(chains.is_empty(), "{} chains", chains.len());
+    }
+
+    #[test]
+    fn a_fillet_much_wider_than_the_ball_is_no_crease() {
+        let (chains, _) = dish_creases(7., 5.);
+        assert!(chains.is_empty(), "{} chains", chains.len());
     }
 
     #[test]
@@ -1136,6 +1357,7 @@ mod tests {
                 0.5,
                 2.,
                 20f64.to_radians(),
+                0.001,
                 0.001,
                 &mut work,
                 &cancel,

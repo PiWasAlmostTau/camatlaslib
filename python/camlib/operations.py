@@ -184,6 +184,8 @@ class Parallel:
     # Stretches where the cutter is proven above the original stock top cut nothing and are left out
     # (None or True, #613); False keeps every pass whole.
     omit_empty_cuts: bool | None = field(default=None, kw_only=True)
+    # Leave out a pass that no entry reaches, and report it, in place of refusing the operation.
+    leave_unentered: bool = field(default=False, kw_only=True)
     # Raster pass angle in degrees from +X (#618), in place of axis: 0/180 is axis 'x' and 90/270 axis 'y',
     # exactly; any other angle runs the rows along it and steps them toward the angle plus 90 degrees.
     # 'auto': the angle is chosen for the part, for the least time at the same finish (#39). The report's
@@ -240,7 +242,7 @@ class Parallel:
         ):
             if result.get(key, 0) is None:
                 result.pop(key)
-        for key in ('one_way', 'slope_aware_stepover', 'slope_boundary_pass', 'fit_arcs'):
+        for key in ('one_way', 'slope_aware_stepover', 'slope_boundary_pass', 'fit_arcs', 'leave_unentered'):
             if result[key] is False:
                 result.pop(key)
         _drop_default_slopes(result)
@@ -274,7 +276,7 @@ def _pattern_dict(op, kind, pattern_fields):
         pattern.pop("outer_radius_mm")
     if pattern.get("max_stepover_mm", 0) is None:
         pattern.pop("max_stepover_mm")
-    for key in ("slope_aware_stepover", "slope_boundary_pass"):
+    for key in ("slope_aware_stepover", "slope_boundary_pass", "leave_unentered"):
         if result.get(key) is False:
             result.pop(key)
     result.update(
@@ -512,6 +514,8 @@ class Scallop:
     # Stretches where the cutter is proven above the original stock top cut nothing and are left out
     # (None or True, #613); False keeps every pass whole.
     omit_empty_cuts: bool | None = field(default=None, kw_only=True)
+    # Leave out a pass that no entry reaches, and report it, in place of refusing the operation.
+    leave_unentered: bool = field(default=False, kw_only=True)
 
     # Climb (None or 'climb') or 'conventional' milling with a clockwise spindle: each pass keeps the stock still to
     # cut, the side further from the boundary, on the cutter's right (climb) or left (#618).
@@ -600,6 +604,8 @@ class Geodesic:
     # Stretches where the cutter is proven above the original stock top cut nothing and are left out
     # (None or True, #613); False keeps every pass whole.
     omit_empty_cuts: bool | None = field(default=None, kw_only=True)
+    # Leave out a pass that no entry reaches, and report it, in place of refusing the operation.
+    leave_unentered: bool = field(default=False, kw_only=True)
 
     # Scallop (cusp) height (mm) to leave, in place of stepover_mm (leave it 0): the stepover that leaves it on a
     # flat, for ball and bull-nose end mills (#618).
@@ -687,6 +693,8 @@ class Pencil:
     # Stretches where the cutter is proven above the original stock top cut nothing and are left out
     # (None or True, #613); False keeps every pass whole.
     omit_empty_cuts: bool | None = field(default=None, kw_only=True)
+    # Leave out a pass that no entry reaches, and report it, in place of refusing the operation.
+    leave_unentered: bool = field(default=False, kw_only=True)
 
     # What a containment (OperationNode limits=Limits(contain=...)) holds in (#618): 'cutter' (the default, the whole
     # cutter), 'center' (the tool centre) or 'contact' (a ball's contact point with the part). Avoid areas keep the
@@ -756,6 +764,8 @@ class Spiral:
     # Stretches where the cutter is proven above the original stock top cut nothing and are left out
     # (None or True, #613); False keeps every pass whole.
     omit_empty_cuts: bool | None = field(default=None, kw_only=True)
+    # Leave out a pass that no entry reaches, and report it, in place of refusing the operation.
+    leave_unentered: bool = field(default=False, kw_only=True)
 
     # Scallop (cusp) height (mm) to leave, in place of stepover_mm (leave it 0): the stepover that leaves it on a
     # flat, for ball and bull-nose end mills (#618).
@@ -828,6 +838,8 @@ class Radial:
     # Stretches where the cutter is proven above the original stock top cut nothing and are left out
     # (None or True, #613); False keeps every pass whole.
     omit_empty_cuts: bool | None = field(default=None, kw_only=True)
+    # Leave out a pass that no entry reaches, and report it, in place of refusing the operation.
+    leave_unentered: bool = field(default=False, kw_only=True)
 
     # What a containment (OperationNode limits=Limits(contain=...)) holds in (#618): 'cutter' (the default, the whole
     # cutter), 'center' (the tool centre) or 'contact' (a ball's contact point with the part). Avoid areas keep the
@@ -905,6 +917,8 @@ class Morph:
     # Stretches where the cutter is proven above the original stock top cut nothing and are left out
     # (None or True, #613); False keeps every pass whole.
     omit_empty_cuts: bool | None = field(default=None, kw_only=True)
+    # Leave out a pass that no entry reaches, and report it, in place of refusing the operation.
+    leave_unentered: bool = field(default=False, kw_only=True)
 
     # Scallop (cusp) height (mm) to leave, in place of stepover_mm (leave it 0): the stepover that leaves it on a
     # flat, for ball and bull-nose end mills (#618).
@@ -985,6 +999,8 @@ class Project:
     # Stretches where the cutter is proven above the original stock top cut nothing and are left out
     # (None or True, #613); False keeps every pass whole.
     omit_empty_cuts: bool | None = field(default=None, kw_only=True)
+    # Leave out a pass that no entry reaches, and report it, in place of refusing the operation.
+    leave_unentered: bool = field(default=False, kw_only=True)
 
     # What a containment (OperationNode limits=Limits(contain=...)) holds in (#618): 'cutter' (the default, the whole
     # cutter), 'center' (the tool centre) or 'contact' (a ball's contact point with the part). Avoid areas keep the

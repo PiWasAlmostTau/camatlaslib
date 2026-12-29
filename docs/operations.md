@@ -3063,7 +3063,8 @@ as slope-limited passes are. The report gives `empty_cut_mm` and
 Set `slope_aware_stepover=True` to use the ball-end raster's `stepover_mm`
 as the flat-surface maximum. Each interval is reduced by the cosine of
 the greatest cross-track facet slope over its proposed strip and cutter
-reach. This follows the [steep-area stepover approach in Autodesk Parallel
+reach. With slope limits only the facets within them count: a wall left to
+another operation does not draw the rows beside it together. This follows the [steep-area stepover approach in Autodesk Parallel
 finishing](https://help.autodesk.com/view/fusion360/ENU/?contextId=MFG-REF-3D-PARALLEL-CMD).
 The report records this option and the maximum generated row pitch.
 Whole-target ridge height still requires the independent material check,
@@ -3122,7 +3123,8 @@ cannot be entered where it was given to start (a ramp cannot come down along
 a path that climbs: the fill pass from a hollow's bottom out to its rim, a
 ring that dips into a hollow) is taken from another end before anything is
 refused: a ring from its highest point, then from each quarter of the way
-round, its direction kept; an open geodesic pass from its other end
+round, its direction kept; an open geodesic pass, or a stretch of a raster
+row cut to and fro that limits cut out, from its other end
 (`retaken_passes`). A pass too short for that ramp (it
 would have to turn back on a span shorter than `min_length_mm`: a fragment a
 fraction of a millimetre long where a pass meets the region's edge, #586), or
@@ -3146,7 +3148,13 @@ refused, naming the operation's pattern (`geodesic finishing geo: ...`), the
 pass, the stock above it and the fixes, when no entry is declared, when the
 pass is one-way (a zigzag would cut back along the row), when the ramp fits
 neither down the pass's path nor along its lead-in line, and when a ramp leg
-is not clear of the part. Rough or rest-rough the area first so the finishing pass starts in
+is not clear of the part. With `leave_unentered=True` (it needs a declared
+entry) the pass is left out instead and the others are cut. The report's
+`unentered_passes` gives each one's ends, length and refusal, and a
+`CamWarning` says how many there are. What they would have cut stays, so
+check the material left; rows linked to each other count as one pass, and
+are left out together. An operation none of whose passes can be entered is
+still refused. Rough or rest-rough the area first so the finishing pass starts in
 cleared stock, declare an entry, or use finer stock cells when the cell bound
 is pessimistic (next to steep walls coarse cells can overstate the depth).
 
@@ -3702,7 +3710,10 @@ the ball touches two faces at once. On a grid of ball contacts (`sample_mm`,
 default a quarter of the tool radius) a crease is where the contact normal
 turns by at least `min_angle_deg` and, across it, one contact point lies
 above the other side's tangent plane; convex edges, around which the ball
-rolls, are not creases. Creases are located by bisection to `path_error_mm`,
+rolls, are not creases. A fillet the ball just fits is one too: on its facets
+the contact goes over in several small steps, so the turn is measured over the
+short travel (about five times `path_error_mm` and the mesh's error together)
+in which one pass leaves about that error, and must be over within it. Creases are located by bisection to `path_error_mm`,
 linked into polylines, and cut like `Project` paths (every chord lifted and
 checked). Creases shorter than the tool radius are skipped.
 
@@ -3762,7 +3773,8 @@ after the operations that left the material.
 `slope_from_deg` (0) and `slope_to_deg` (90): the usual contact-angle limits.
 The angle is between the tool axis and the ball's contact normal (0 on flats,
 90 against vertical walls). Passes are kept only where it lies within the
-limits (located to within a quarter of the tool radius); each kept run starts
+limits (located to within a quarter of the tool radius, 0.1 mm for `Pencil`; a
+`Waterline`'s machining limits are cut exactly); each kept run starts
 with a vertical plunge onto the surface. What the limits leave out of a
 pattern is counted in the report, never dropped unsaid (#42):
 `skipped_by_slope`, and likewise `skipped_by_rest` (stock already within
