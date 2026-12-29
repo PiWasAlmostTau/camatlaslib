@@ -40,7 +40,7 @@ the tenth on `fix/swarf-certificate`,
 the eleventh on `fix/trace-breakthrough`,
 the next six on `fix/finishing-gaps`, the next five on `fix/scallop-links`, the next three on
 `fix/waterline-links`, the next five on `fix/scallop-walls`,
-the next on `fix/thin-faces`, the rest on `fix/waterline-speed`:
+the next on `fix/thin-faces`, the next on `fix/waterline-speed`, the rest on `fix/one-wall-at-a-time`:
 
 | What was wrong | What changed |
 |---|---|
@@ -76,6 +76,8 @@ the next on `fix/thin-faces`, the rest on `fix/waterline-speed`:
 | `steep_and_shallow` with rows leaves up to 0.3 mm in a fillet the ball just fits, unless a pencil pass follows | the pass along the boundary runs there too |
 | `Scallop` inside machining limits cuts side to side, with a lift at every pass, instead of in rings: cutting the area out left a triangle of no width, and one had the area refused | such triangles are mended, and the surface stays closed |
 | `Waterline` takes up to a hundred times as long on a level with one sharp inside corner: every cell of the level is halved for it, down to the finest | only the cell that cannot be proven is split |
+| `Waterline` cuts a pocket's wall, an island in it and the outline round both in turns, entering each again from the top at every level | each wall is cut from top to bottom on its own; a wall an island runs into comes after the island |
+| A steep pass ends in scraps of a few millimetres along the foot of a wall and where the slope is about the limit, each with a ramp from the top | a stretch shorter than four ball radii there (within 5 degrees of the limit) is cut on through |
 
 ## Known and not fixed yet
 

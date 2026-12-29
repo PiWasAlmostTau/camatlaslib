@@ -12,7 +12,7 @@ use crate::{
     tool::{CutterShape, ToolAssembly, valid_id},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 mod fiber;
 mod support;
 mod window;
@@ -1382,18 +1382,50 @@ struct Emission {
     finished: bool,
 }
 /// Groups the pieces into stacks (#46): top-down over the levels, a contour
-/// joins the stack whose contour at that stack's latest level it overlaps
-/// (islands grow downward, holes shrink); a contour overlapping none starts
-/// a stack, and one overlapping several starts a new stack cut after them
-/// (a merge). Pieces keep their level order within a stack.
-fn build_stacks(rings: &[Vec<[f64; 2]>], ring_slots: &[usize], pieces: &[Piece]) -> Vec<Stack> {
+/// joins the stack of the contour above that is the same wall lower down; one
+/// with none above starts a stack, and one that several run into starts a new
+/// stack cut after them (a merge). Pieces keep their level order within a
+/// stack.
+///
+/// Which is the same wall is told by what does not change on the way down.
+/// Just inside an island's contour there is metal, and below it too: the
+/// contour round that point a level down is the island's. Just inside a
+/// hole's there is none, nor above it. So the wall of a pocket, an island in
+/// it and the outline of the part round both are three stacks, though each
+/// lies within the last. In one stack they were cut in turns, each entered
+/// from the top again at every level.
+///
+/// Where an island runs into the wall round it lower down, the wall from
+/// there on is a new stack, cut after both. Of the parts a hole divides into,
+/// the largest goes on in its stack and each other starts one after it. A
+/// notch in an outline that closes lower down is a hole from there on, cut
+/// after the outlines round it. A contour the limits leave no piece of still
+/// carries its wall on; one outside the stock is missing altogether, and what
+/// has no contour round it lies in that one.
+/// `clockwise`: whether islands run so (holes run the other way).
+fn build_stacks(
+    rings: &[Vec<[f64; 2]>],
+    ring_slots: &[usize],
+    pieces: &[Piece],
+    clockwise: bool,
+) -> Vec<Stack> {
     let boxes: Vec<[f64; 4]> = rings.iter().map(|r| ring_box(r)).collect();
-    let mut has_piece = vec![false; rings.len()];
-    for p in pieces {
-        has_piece[p.ring] = true;
-    }
+    let areas: Vec<f64> = rings.iter().map(|r| ring_area(r)).collect();
+    let within: Vec<Option<[f64; 2]>> = rings.iter().map(|r| just_inside(r)).collect();
+    let island = |r: usize| (areas[r] < 0.) == clockwise;
+    // The smallest of some rings round a point.
+    let round = |of: &mut dyn Iterator<Item = usize>, p: [f64; 2]| -> Option<usize> {
+        of.filter(|&r| {
+            let b = &boxes[r];
+            (0..2).all(|k| b[k] <= p[k] && p[k] <= b[k + 2]) && point_in_ring(p, &rings[r])
+        })
+        .min_by(|&a, &b| areas[a].abs().total_cmp(&areas[b].abs()))
+    };
     let mut stacks: Vec<Stack> = vec![];
-    let mut frontier: Vec<Vec<usize>> = vec![];
+    // Each stack's contour at its latest level, until another takes over.
+    let mut frontier: Vec<Option<usize>> = vec![];
+    // The hole an island lies in, at its own level.
+    let mut hole = vec![None; rings.len()];
     let mut ring_stack = vec![usize::MAX; rings.len()];
     let mut i = 0;
     while i < rings.len() {
@@ -1401,53 +1433,119 @@ fn build_stacks(rings: &[Vec<[f64; 2]>], ring_slots: &[usize], pieces: &[Piece])
         while j < rings.len() && ring_slots[j] == ring_slots[i] {
             j += 1;
         }
-        let mut joined: Vec<(usize, usize)> = vec![];
-        let mut merged: Vec<usize> = vec![];
-        for r in (i..j).filter(|&r| has_piece[r]) {
-            let hits: Vec<usize> = (0..stacks.len())
-                .filter(|&s| {
-                    frontier[s]
-                        .iter()
-                        .any(|&f| rings_overlap(&rings[f], &boxes[f], &rings[r], &boxes[r]))
-                })
-                .collect();
-            let s = if hits.len() == 1 {
-                hits[0]
-            } else {
-                stacks.push(Stack {
-                    pieces: vec![],
-                    parents: hits.clone(),
-                    next: 0,
-                    deferred: false,
-                });
-                frontier.push(vec![]);
-                merged.extend(hits);
-                stacks.len() - 1
+        let level: Vec<usize> = (i..j).collect();
+        // The stacks that run into each contour of the level.
+        let mut hits: Vec<Vec<usize>> = vec![vec![]; level.len()];
+        for (k, &r) in level.iter().enumerate().filter(|&(_, &r)| !island(r)) {
+            let above = within[r].and_then(|p| round(&mut frontier.iter().flatten().copied(), p));
+            hits[k].extend(
+                above.and_then(|f| frontier.iter().position(|&g| g == Some(f) && !island(f))),
+            );
+        }
+        // The islands that lie in an outline outside the stock.
+        let mut swallowed = vec![];
+        for s in 0..stacks.len() {
+            let Some(f) = frontier[s].filter(|&f| island(f)) else {
+                continue;
             };
-            ring_stack[r] = s;
-            joined.push((s, r));
-        }
-        let mut touched: Vec<usize> = joined.iter().map(|&(s, _)| s).collect();
-        touched.sort_unstable();
-        touched.dedup();
-        for &s in &touched {
-            frontier[s] = joined
-                .iter()
-                .filter(|&&(t, _)| t == s)
-                .map(|&(_, r)| r)
-                .collect();
-        }
-        for s in merged {
-            if !touched.contains(&s) {
-                frontier[s].clear();
+            let Some(p) = within[f] else { continue };
+            let r = round(&mut (i..j), p);
+            let wall: Option<usize> = hole[f]
+                .filter(|&w: &usize| r.is_none_or(|r| point_in_ring(rings[w][0], &rings[r])));
+            if wall.is_some() {
+                // Gone into the wall of the hole it stood in.
+                let wall = frontier.iter().position(|&g| g == wall);
+                for h in &mut hits {
+                    if wall.is_some_and(|w| h.contains(&w)) {
+                        h.push(s);
+                    }
+                }
+            } else if let Some(r) = r.filter(|&r| island(r)) {
+                hits[r - i].push(s);
+            } else if r.is_none() {
+                swallowed.push(s);
             }
+        }
+        // What a hole that was open to the outside a level up comes after.
+        let mut after: Vec<Vec<usize>> = vec![vec![]; level.len()];
+        for (k, &r) in level.iter().enumerate() {
+            if !island(r) && hits[k].is_empty() {
+                let outlines = &mut (i..j).filter(|&o| island(o));
+                let outline = within[r].and_then(|p| round(outlines, p));
+                after[k] = outline.map_or_else(|| swallowed.clone(), |o| hits[o - i].clone());
+            }
+        }
+        for r in (i..j).filter(|&r| island(r)) {
+            let holes = &mut (i..j).filter(|&h| !island(h));
+            hole[r] = within[r].and_then(|p| round(holes, p));
+        }
+        let mut order: Vec<usize> = (0..level.len()).collect();
+        let size = |k: usize| areas[level[k]].abs();
+        order.sort_by(|&a, &b| size(b).total_cmp(&size(a)).then(a.cmp(&b)));
+        let mut next: Vec<(usize, usize)> = vec![];
+        let mut ended: Vec<usize> = vec![];
+        for k in order {
+            let s = match hits[k][..] {
+                [s] if !next.iter().any(|&(t, _)| t == s) => s,
+                _ => {
+                    ended.extend(&hits[k]);
+                    let mut parents = std::mem::take(&mut hits[k]);
+                    parents.append(&mut after[k]);
+                    stacks.push(Stack {
+                        pieces: vec![],
+                        parents,
+                        next: 0,
+                        deferred: false,
+                    });
+                    frontier.push(None);
+                    stacks.len() - 1
+                }
+            };
+            ring_stack[level[k]] = s;
+            next.push((s, level[k]));
+        }
+        for p in ended {
+            frontier[p] = None;
+        }
+        for (s, r) in next {
+            frontier[s] = Some(r);
         }
         i = j;
     }
     for (k, p) in pieces.iter().enumerate() {
         stacks[ring_stack[p.ring]].pieces.push(k);
     }
-    stacks
+    without_empty(stacks)
+}
+/// The stacks that have pieces; one that comes after an empty stack comes
+/// after what that one did (parents are listed before their children).
+fn without_empty(stacks: Vec<Stack>) -> Vec<Stack> {
+    let mut kept: Vec<Stack> = vec![];
+    // What each stack stands for in a list of parents.
+    let mut stands_for: Vec<Vec<usize>> = vec![];
+    for mut stack in stacks {
+        let parents = stack.parents.iter().flat_map(|&p| &stands_for[p]);
+        let mut parents: Vec<usize> = parents.copied().collect();
+        parents.sort_unstable();
+        parents.dedup();
+        if stack.pieces.is_empty() {
+            stands_for.push(parents);
+        } else {
+            stands_for.push(vec![kept.len()]);
+            stack.parents = parents;
+            kept.push(stack);
+        }
+    }
+    kept
+}
+/// The area within a ring, negative where it runs clockwise.
+fn ring_area(ring: &[[f64; 2]]) -> f64 {
+    let o = ring.first().copied().unwrap_or_default();
+    ring.iter()
+        .zip(ring.iter().cycle().skip(1))
+        .map(|(p, q)| (p[0] - o[0]) * (q[1] - o[1]) - (q[0] - o[0]) * (p[1] - o[1]))
+        .sum::<f64>()
+        / 2.
 }
 fn ring_box(ring: &[[f64; 2]]) -> [f64; 4] {
     ring.iter().fold(
@@ -1483,14 +1581,6 @@ fn point_in_ring(p: [f64; 2], ring: &[[f64; 2]]) -> bool {
     }
     inside
 }
-fn segments_cross(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
-    let cross = |o: [f64; 2], p: [f64; 2], q: [f64; 2]| {
-        (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0])
-    };
-    let (d1, d2) = (cross(c, d, a), cross(c, d, b));
-    let (d3, d4) = (cross(a, b, c), cross(a, b, d));
-    (d1 > 0.) != (d2 > 0.) && (d3 > 0.) != (d4 > 0.)
-}
 /// A point inside the ring, 0.01 mm in from the middle of its longest edge
 /// (None in a ring narrower than that there).
 fn just_inside(ring: &[[f64; 2]]) -> Option<[f64; 2]> {
@@ -1508,32 +1598,6 @@ fn just_inside(ring: &[[f64; 2]]) -> Option<[f64; 2]> {
         })
         .into_iter()
         .find(|p| point_in_ring(*p, ring))
-}
-/// Whether two closed contours' regions overlap: one contains a vertex or a
-/// point just inside the other, or their edges cross. (The contours of a
-/// straight wall are one and the same at every level: their vertices lie on
-/// each other's edges, which counts as inside on some sides only, and no
-/// edges cross.)
-fn rings_overlap(a: &[[f64; 2]], ba: &[f64; 4], b: &[[f64; 2]], bb: &[f64; 4]) -> bool {
-    if ba[0] > bb[2] || bb[0] > ba[2] || ba[1] > bb[3] || bb[1] > ba[3] {
-        return false;
-    }
-    if point_in_ring(a[0], b)
-        || point_in_ring(b[0], a)
-        || just_inside(a).is_some_and(|p| point_in_ring(p, b))
-        || just_inside(b).is_some_and(|p| point_in_ring(p, a))
-    {
-        return true;
-    }
-    a.iter()
-        .zip(a.iter().cycle().skip(1))
-        .take(a.len())
-        .any(|(p, q)| {
-            b.iter()
-                .zip(b.iter().cycle().skip(1))
-                .take(b.len())
-                .any(|(r, s)| segments_cross(*p, *q, *r, *s))
-        })
 }
 /// The arc length and point of a loop (lines) nearest to `p`.
 fn nearest_on_loop(edges: &[Stroke], p: [f64; 2]) -> (f64, [f64; 2]) {
@@ -1647,12 +1711,51 @@ fn runs_bridge(ring: &[[f64; 2]], runs: &[Vec<[f64; 2]>], max_gap: f64) -> bool 
         (next - spans[i].1).rem_euclid(total) < max_gap
     })
 }
+/// How far past a slope limit (radians, 5 degrees) a contour is still cut
+/// where that joins two stretches within it.
+const SLOPE_PAST: f64 = 5. * std::f64::consts::PI / 180.;
+/// A contour's samples in order: the point, the way to the next, and
+/// whether it is within the slope limits, and within them or near them.
+type SlopeSample = ([f64; 2], f64, bool, bool);
+/// Counts the stretches a little past the slope limits, or at the foot of what
+/// is within them, as within them where they are shorter than `max_gap` and lie between two that are: each scrap
+/// was otherwise left and entered from above again, down a ramp many times
+/// as long as the gap.
+fn over_short_gaps(samples: &mut [SlopeSample], closed: bool, max_gap: f64) {
+    let n = samples.len();
+    let Some(first) = samples.iter().position(|s| s.2) else {
+        return;
+    };
+    // From a sample within the limits round to it again; an open run ends at
+    // its last sample.
+    let (mut gap, mut length, mut near) = (vec![], samples[first].1, true);
+    for k in 1..=n {
+        if !closed && first + k >= n {
+            return;
+        }
+        let i = (first + k) % n;
+        let (_, step, within, by) = samples[i];
+        if !within {
+            length += step;
+            near &= by;
+            gap.push(i);
+            continue;
+        }
+        if near && length < max_gap {
+            for &g in &gap {
+                samples[g].2 = true;
+            }
+        }
+        (length, near) = (step, true);
+        gap.clear();
+    }
+}
 /// The fragments an in-between level keeps of one run the slope or region
 /// limits allow (#46), cut as one piece when every gap between them along
 /// the run is shorter than `max_gap`: the stretch of `run` from the first
-/// fragment's start to the last one's end. The gaps lie inside the limits
-/// (only the scallop rule left them out), so cutting them stays within
-/// what the operation may cut. None when the fragments do not bridge.
+/// fragment's start to the last one's end. The gaps lie in a run the
+/// limits keep (only the scallop rule left them out), so cutting them stays
+/// within what the operation may cut. None when the fragments do not bridge.
 /// The arc length along `edges` (an open polyline) of the point nearest `p`
 /// at or after arc length `from`.
 fn position_from(edges: &[Stroke], p: [f64; 2], from: f64) -> f64 {
@@ -3052,7 +3155,16 @@ impl WaterlinePlan {
                     .sum();
                 // `scallop`: also the in-between level's own rule; without
                 // it, only what the slope and region limits allow.
-                let mut keep = |p: [f64; 2], scallop: bool| -> Result<bool, String> {
+                // `past`: how far past the slope limits (radians) still counts.
+                // `known`: what was settled for a sample of the contour.
+                let known = std::cell::RefCell::new(HashMap::<[u64; 2], bool>::new());
+                let mut keep = |p: [f64; 2], scallop: bool, past: f64| -> Result<bool, String> {
+                    if !scallop
+                        && past == 0.
+                        && let Some(&within) = known.borrow().get(&p.map(f64::to_bits))
+                    {
+                        return Ok(within);
+                    }
                     if slope.is_some() || scallop && keep_below.is_finite() {
                         let mut contact = |raised: f64, reach: f64| {
                             sample_contact(
@@ -3070,9 +3182,23 @@ impl WaterlinePlan {
                         if scallop && greatest.sin() >= keep_below {
                             return Ok(false);
                         }
+                        if known.borrow().get(&p.map(f64::to_bits)) == Some(&true) {
+                            return Ok(true);
+                        }
                         if let Some((lo, hi)) = slope {
+                            let (lo, hi) = (lo - past, hi + past);
                             if least > hi + 1e-9 {
                                 return Ok(false);
+                            }
+                            if greatest < lo - 1e-9 && past > 0. {
+                                // At the foot of a wall the last level cut.
+                                let Some(gap) = gap else {
+                                    return Ok(false);
+                                };
+                                let above = contact(gap, gap / lo.tan())?;
+                                return Ok(above.is_some_and(|c| {
+                                    c.angles.1 >= lo - 1e-9 && c.angles.0 <= hi + 1e-9
+                                }));
                             }
                             if greatest < lo - 1e-9 {
                                 // Where the ball nearly fills a rounding, its
@@ -3140,6 +3266,23 @@ impl WaterlinePlan {
                         whole_path(&mut loops);
                         continue;
                     }
+                    if slope.is_some() {
+                        // A contour that runs along where the surface has the
+                        // limit's slope, or along the foot of a wall (the
+                        // contact jumps now less, now more than twice the
+                        // way, below), is within it and past it in turns.
+                        let mut samples = vec![];
+                        crate::finishing::each_sample(&path, spacing, |p, step| {
+                            let within = keep(p, false, 0.)?;
+                            let near = within || keep(p, false, SLOPE_PAST)?;
+                            samples.push((p, step, within, near));
+                            Ok(())
+                        })?;
+                        over_short_gaps(&mut samples, closed, BRIDGE_RADII * self.radius);
+                        known
+                            .borrow_mut()
+                            .extend(samples.iter().map(|s| (s.0.map(f64::to_bits), s.2)));
+                    }
                     let join = |mut runs: Vec<Vec<[f64; 2]>>| {
                         if closed
                             && runs.len() >= 2
@@ -3160,11 +3303,11 @@ impl WaterlinePlan {
                         for run in join(crate::finishing::filter_runs(
                             vec![path.clone()],
                             spacing,
-                            |p| keep(p, false),
+                            |p| keep(p, false, 0.),
                         )?) {
                             let kept =
                                 crate::finishing::filter_runs(vec![run.clone()], spacing, |p| {
-                                    keep(p, true)
+                                    keep(p, true, 0.)
                                 })?;
                             match bridge_open(&run, &kept, BRIDGE_RADII * self.radius) {
                                 Some(piece) => runs.push(piece),
@@ -3174,7 +3317,7 @@ impl WaterlinePlan {
                         runs
                     } else {
                         crate::finishing::filter_runs(vec![path.clone()], spacing, |p| {
-                            keep(p, true)
+                            keep(p, true, 0.)
                         })?
                     };
                     let whole = runs.len() == 1
@@ -3184,7 +3327,7 @@ impl WaterlinePlan {
                     // with only short gaps between them cuts it whole (#46):
                     // one closed loop the level above links to, not a retract
                     // and an entry per fragment. Never where slope or region
-                    // limits cut the contour: those parts must stay uncut.
+                    // limits cut the contour (`over_short_gaps` has decided there).
                     let bridged = !whole
                         && depth > 0
                         && !limited
@@ -3235,7 +3378,7 @@ impl WaterlinePlan {
             }));
             self.slot += 1;
         }
-        let stacks = build_stacks(&rings, &ring_slots, &pieces);
+        let stacks = build_stacks(&rings, &ring_slots, &pieces, self.op.reverse);
         Ok(Emission {
             pieces,
             rings,
@@ -6064,21 +6207,176 @@ mod entry_tests {
         );
     }
 
-    #[test]
-    fn the_same_contour_at_two_levels_is_one_stack() {
-        let square = [[3., 3.], [-3., 3.], [-3., -3.], [3., -3.]];
-        for turn in 0..4 {
-            let mut ring = square.to_vec();
-            ring.rotate_left(turn);
-            let around = ring_box(&ring);
-            assert!(rings_overlap(&ring, &around, &square, &ring_box(&square)));
-            // Beside it, sharing an edge: another island.
-            let beside: Vec<_> = ring.iter().map(|p| [p[0] + 6., p[1]]).collect();
-            assert!(
-                !rings_overlap(&beside, &ring_box(&beside), &square, &around),
-                "{turn}"
-            );
+    /// The stacks of the contours of some levels, each a square (its middle,
+    /// half its side, whether it is an island), all of them cut: the stack of
+    /// each square, by level, and the stacks' parents.
+    fn stacked(
+        levels: &[&[([f64; 2], f64, bool)]],
+        clockwise: bool,
+    ) -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
+        stacked_but(levels, clockwise, &[])
+    }
+    /// As `stacked`, the limits leaving some contours (by their count) out:
+    /// those are in stack `usize::MAX`.
+    fn stacked_but(
+        levels: &[&[([f64; 2], f64, bool)]],
+        clockwise: bool,
+        left_out: &[usize],
+    ) -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
+        let (mut rings, mut slots, mut pieces) = (vec![], vec![], vec![]);
+        for (slot, level) in levels.iter().enumerate() {
+            for &([x, y], h, island) in *level {
+                let mut ring = vec![
+                    [x + h, y + h],
+                    [x - h, y + h],
+                    [x - h, y - h],
+                    [x + h, y - h],
+                ];
+                if island == clockwise {
+                    ring.reverse();
+                }
+                // The start is anywhere along a contour.
+                ring.rotate_left(slot % 4);
+                if !left_out.contains(&rings.len()) {
+                    pieces.push(Piece {
+                        z: -(slot as f64),
+                        ring: rings.len(),
+                        closed: true,
+                        strokes: vec![],
+                    });
+                }
+                rings.push(ring);
+                slots.push(slot);
+            }
         }
+        let stacks = build_stacks(&rings, &slots, &pieces, clockwise);
+        let of = |k: usize| {
+            let piece = pieces.iter().position(|p| p.ring == k);
+            piece.map_or(usize::MAX, |k| {
+                stacks.iter().position(|s| s.pieces.contains(&k)).unwrap()
+            })
+        };
+        let mut k = 0..;
+        let found = levels
+            .iter()
+            .map(|l| l.iter().map(|_| of(k.next().unwrap())).collect())
+            .collect();
+        (found, stacks.into_iter().map(|s| s.parents).collect())
+    }
+
+    #[test]
+    fn a_pocket_the_island_in_it_and_the_outline_round_both_are_three_stacks() {
+        for clockwise in [false, true] {
+            // Straight walls (the same contour twice), then sloped ones.
+            let level = |grow: f64| {
+                [
+                    ([0., 0.], 20. + grow, true),
+                    ([0., 0.], 12. - grow, false),
+                    ([1., 0.], 3. + grow, true),
+                    // Beside the part, sharing a side's line: another island.
+                    ([60., 0.], 20. + grow, true),
+                ]
+            };
+            let (stacks, parents) = stacked(
+                &[&level(0.), &level(0.), &level(0.5), &level(1.)],
+                clockwise,
+            );
+            assert!(stacks.iter().all(|l| l == &stacks[0]), "{stacks:?}");
+            let mut apart = stacks[0].clone();
+            apart.sort_unstable();
+            apart.dedup();
+            assert_eq!(apart.len(), 4, "{stacks:?}");
+            assert!(parents.iter().all(Vec::is_empty));
+        }
+    }
+
+    #[test]
+    fn a_wall_an_island_runs_into_is_cut_after_the_island() {
+        // The island at the pocket's side grows until it is part of the wall:
+        // from there on the wall meets the stock the island's levels clear.
+        let (outline, pocket) = (([0., 0.], 20., true), ([0., 0.], 12., false));
+        let high: [_; 3] = [outline, pocket, ([7., 0.], 3., true)];
+        let low = [outline, ([-4., 0.], 8., false)];
+        let (stacks, parents) = stacked(&[&high, &high, &low, &low], false);
+        assert_eq!(stacks[2][0], stacks[0][0], "the outline goes on");
+        let merged = stacks[2][1];
+        assert_eq!(stacks[3][1], merged);
+        let mut after = parents[merged].clone();
+        after.sort_unstable();
+        let mut both = vec![stacks[0][1], stacks[0][2]];
+        both.sort_unstable();
+        assert_eq!(after, both);
+    }
+
+    #[test]
+    fn a_wall_is_cut_after_an_island_whose_outline_is_outside_the_stock() {
+        let (pocket, island) = (([0., 0.], 12., false), ([7., 0.], 3., true));
+        let low = [([-4., 0.], 8., false)];
+        let (stacks, parents) = stacked(&[&[pocket, island], &low, &low], false);
+        assert_eq!(stacks[1], stacks[2]);
+        assert_eq!(parents[stacks[1][0]], vec![stacks[0][0], stacks[0][1]]);
+    }
+
+    #[test]
+    fn a_pocket_a_notch_closes_into_is_cut_after_the_outline() {
+        // Two islands with a channel between, joined round it lower down.
+        let apart = [([-10., 0.], 6., true), ([10., 0.], 6., true)];
+        let (joined, pocket) = (([0., 0.], 20., true), ([0., 0.], 3., false));
+        let (stacks, parents) = stacked(&[&apart, &[joined, pocket]], false);
+        assert_eq!(parents[stacks[1][1]], vec![0, 1]);
+        // The joined outline has gone outside the stock.
+        let (stacks, parents) = stacked(&[&apart, &[pocket]], false);
+        assert_eq!(parents[stacks[1][0]], vec![0, 1]);
+    }
+
+    #[test]
+    fn a_wall_with_no_piece_at_a_level_still_goes_on() {
+        // The pocket's wall is outside the limits above where the island joins
+        // it, or in the first of the levels below too.
+        let (pocket, island) = (([0., 0.], 12., false), ([7., 0.], 3., true));
+        let (high, low) = ([pocket, island], [([-4., 0.], 8., false)]);
+        for left_out in [&[2][..], &[2, 4]] {
+            let levels: [&[_]; 4] = [&high, &high, &low, &low];
+            let (stacks, parents) = stacked_but(&levels, false, left_out);
+            assert_eq!(parents[stacks[3][0]], stacks[0], "{left_out:?}");
+        }
+        // Never cut at all: what comes after it comes after nothing.
+        let levels: [&[_]; 3] = [&[pocket], &low, &low];
+        let (stacks, parents) = stacked_but(&levels, false, &[0, 1]);
+        assert_eq!((stacks[2][0], parents.len()), (0, 1));
+    }
+
+    #[test]
+    fn a_pocket_that_divides_goes_on_in_its_larger_part() {
+        let whole = [([0., 0.], 10., false)];
+        let parts = [([-7., 0.], 2., false), ([4., 0.], 5., false)];
+        let (stacks, parents) = stacked(&[&whole, &parts, &parts], false);
+        assert_eq!(stacks[1][1], stacks[0][0]);
+        assert_ne!(stacks[1][0], stacks[0][0]);
+        assert_eq!(stacks[2], stacks[1]);
+        assert_eq!(parents[stacks[1][0]], vec![stacks[0][0]]);
+    }
+
+    #[test]
+    fn short_stretches_near_the_limits_are_cut_on_through() {
+        let run = |within: &[u8], closed: bool| {
+            // 1: within the limits, 0: near them, 2: far from them.
+            let mut samples: Vec<SlopeSample> = within
+                .iter()
+                .map(|&w| ([0., 0.], 1., w == 1, w < 2))
+                .collect();
+            over_short_gaps(&mut samples, closed, 3.5);
+            samples.iter().map(|s| u8::from(s.2)).collect::<Vec<_>>()
+        };
+        assert_eq!(run(&[1, 0, 0, 1], false), [1, 1, 1, 1]);
+        // Four steps from one to the other is too long; and one far from the
+        // limits keeps the whole stretch out.
+        assert_eq!(run(&[1, 0, 0, 0, 1], false), [1, 0, 0, 0, 1]);
+        assert_eq!(run(&[1, 0, 2, 1], false), [1, 0, 0, 1]);
+        // Round the start of a closed contour, not past an open one's ends.
+        assert_eq!(run(&[0, 1, 0, 0, 0, 1, 0], true), [1, 1, 0, 0, 0, 1, 1]);
+        assert_eq!(run(&[0, 1, 0, 1, 0], false), [0, 1, 1, 1, 0]);
+        assert_eq!(run(&[0, 0], true), [0, 0]);
     }
 
     #[test]

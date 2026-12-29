@@ -1173,7 +1173,7 @@ impl Skipped {
 
 /// The points of a pass that `filter_runs_by` judges, at most `spacing` apart
 /// with every vertex among them, each with the way to the next.
-fn each_sample(
+pub(crate) fn each_sample(
     pass: &[[f64; 2]],
     spacing: f64,
     mut visit: impl FnMut([f64; 2], f64) -> Result<(), String>,

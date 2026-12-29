@@ -868,7 +868,11 @@ fn slope_limits_keep_only_the_steep_parts_of_each_contour() {
     assert!(!steep.is_empty() && length(&steep) < length(&all) - 1.);
     let surface = op.surface.prepare(op.floor_z_mm, 1e-5, &cancel).unwrap();
     let mut work = SurfaceWork::default();
+    // A stretch past the limit is cut on through only where it is short (under
+    // four ball radii) and within 5 degrees of the limit.
+    let mut past = 0.;
     for cut in &steep {
+        let mut least = f64::INFINITY;
         for p in [cut.curve.start(), cut.curve.end()] {
             let angle = surface
                 .contact([p[0], p[1]], 2.005, &mut work, &cancel)
@@ -876,10 +880,17 @@ fn slope_limits_keep_only_the_steep_parts_of_each_contour() {
                 .contact_angle(2.005)
                 .to_degrees();
             assert!(
-                angle >= 65. - 1e-6,
+                angle >= 60. - 1e-6,
                 "steep-only cut at contact angle {angle}"
             );
+            least = least.min(angle);
         }
+        if least >= 65. - 1e-6 {
+            past = 0.;
+        } else {
+            past += length(std::slice::from_ref(cut));
+        }
+        assert!(past < 8., "{past} mm in a row past the slope limit");
     }
 }
 #[test]

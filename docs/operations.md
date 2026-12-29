@@ -3998,10 +3998,13 @@ diameter of each other and are one entry. The toolpath does not change.
 
 Ball end mills cut one island at a time, top to bottom (#46). Every level is
 contoured first; its contours (and the runs the in-between levels, slope or
-region limits keep) are grouped into stacks: going down, a contour joins the
-stack whose contour at that stack's latest level it overlaps (islands grow
-downward, holes shrink), a contour overlapping none starts a stack, and one
-overlapping several merges them into a new stack cut after them. The tool
+region limits keep) are grouped into stacks, one for each wall: going
+down, a contour joins the stack of the same wall above it. The wall of a
+pocket, an island in it and the outline round both are three stacks. Where an
+island runs into the pocket's wall, or islands into one another, the wall
+from there on is a new stack, cut after them; a pocket that divides goes on in
+its largest part and its other parts come after; and a notch that closes into
+a pocket comes after the outline round it. The tool
 finishes a stack before moving to the nearest next one. Where cutting a stack
 top to bottom would make a move fail the neck, shank or holder reach check
 against the live stock - typically a neighbour's uncut stock the shank would
@@ -4133,6 +4136,14 @@ coarse stepdowns every wall that is not exactly vertical gets extra levels (a
 planning time grow on drafted or curved parts; once the stepdown is fine
 enough that the wall scallop's gain is under the tolerance, no sub-levels are
 added and the cycle is unchanged.
+
+Short stretches past a slope limit (fork): a contour along where the surface
+has the limit's slope, or along the foot of a wall, is within the limits and
+past them in turns, and came apart into scraps of a few millimetres, each
+with its own ramp. A stretch shorter than four ball radii between two parts
+within the limits is cut on through where it is at most 5 degrees past them,
+or at the foot of a wall the level above was still on. So a pass may cut that
+far past `slope_from_deg` or `slope_to_deg`, never past the machining limits.
 
 The level under the last one inside `slope_from_deg` (fork): where the ball
 nearly fills a rounding, one step down takes its contact from the wall right

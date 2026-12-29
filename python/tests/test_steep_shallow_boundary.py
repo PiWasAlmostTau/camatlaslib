@@ -150,8 +150,9 @@ class SteepAndShallowBoundaryTest(unittest.TestCase):
         def most(name, low, high):
             return float(np.minimum(*self.left(name))[self.band(low, high)].max())
 
-        # With no overlap and no pass along the boundary, the ends of the two operations' passes leave more there.
-        self.assertGreater(most("bare", 28, 32), max(most("bare", 20, 28), most("bare", 32, 40)) + 0.01)
+        # With no overlap and no pass along the boundary it is no more either: the steep operation's levels go on a few
+        # degrees past the threshold rather than end in scraps along it. (They left 0.01 mm more there before.)
+        self.assertLess(most("bare", 28, 32), max(most("bare", 20, 28), most("bare", 32, 40)) + 0.005)
         # With the pass: within 0.005 mm of what each side leaves anyway.
         self.assertLess(most("boundary", 28, 30), most("boundary", 20, 28) + 0.005)
         self.assertLess(most("boundary", 30, 32), most("boundary", 32, 40) + 0.005)
