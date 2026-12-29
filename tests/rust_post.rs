@@ -545,12 +545,13 @@ fn a_t_word_within_a_stated_bound_must_be_followed_by_its_regroup_rapid() {
         .lines()
         .map(String::from)
         .collect();
-    // The second T word, then the rapid of X (a diameter) and Z to the
-    // start position (radius 20, z 5); the first tool gets none.
+    // Each T word, then the rapid of X (a diameter) and Z to the start
+    // position (radius 20, z 5): run again, the first one finds the turret
+    // with the last tool's tip there.
     let change = program.iter().position(|l| l == "T0404").unwrap();
     assert_eq!(program[change + 1], "G0 X40 Z5");
     let first = program.iter().position(|l| l == "T0203").unwrap();
-    assert_eq!(program[first + 1], "M3 S800");
+    assert_eq!(program[first + 1..first + 3], ["G0 X40 Z5", "M3 S800"]);
 
     // The decoder alone, on the same blocks as far as the T word.
     let input: Value = serde_json::from_str(LATHE_REGROUP).unwrap();
@@ -561,10 +562,26 @@ fn a_t_word_within_a_stated_bound_must_be_followed_by_its_regroup_rapid() {
         kind: MoveKind::Rapid,
     };
     let mut decoder = Decoder::new(&machine, [20., 0., 5.], Default::default()).unwrap();
-    for line in &program[..change] {
+    let read = |decoder: &mut Decoder, lines: &[String]| {
         decoder
-            .read(std::slice::from_ref(line), Some(&context))
-            .unwrap_or_else(|e| panic!("{line}: {e}"));
+            .read(lines, Some(&context))
+            .unwrap_or_else(|e| panic!("{lines:?}: {e}"));
+    };
+    for line in &program[..first] {
+        read(&mut decoder, std::slice::from_ref(line));
+    }
+    // The first T word alone, or with another block after it, is refused.
+    for blocks in [&["T0203"][..], &["T0203", "M3 S800"], &["T0203", "G0 Z5"]] {
+        let lines: Vec<String> = blocks.iter().map(|b| b.to_string()).collect();
+        let error = decoder.clone().read(&lines, Some(&context)).unwrap_err();
+        assert!(
+            error.contains("the first T word is followed by the rapid of X and Z to the program's start position, radius 20, z 5 mm"),
+            "{blocks:?}: {error}"
+        );
+    }
+    read(&mut decoder, &program[first..first + 2]);
+    for line in &program[first + 2..change] {
+        read(&mut decoder, std::slice::from_ref(line));
     }
     let after = |blocks: &[&str]| {
         let lines: Vec<String> = blocks.iter().map(|b| b.to_string()).collect();
@@ -629,6 +646,105 @@ fn a_t_word_within_a_stated_bound_must_be_followed_by_its_regroup_rapid() {
             .unwrap_err()
             .contains("two finite distances")
     );
+}
+
+/// The same lathe where the control takes the carriage to a place of its own
+/// at every T word: a tool's tip is then within the bound of (60, 80).
+fn at_its_own_place() -> Value {
+    let mut input: Value = serde_json::from_str(LATHE_REGROUP).unwrap();
+    input["machine"]["tool_change_position_mode"] = "machine_position".into();
+    input["machine"]["tool_change_tip_at_mm"] = serde_json::json!([60.0, 80.0]);
+    input
+}
+
+#[test]
+fn a_t_word_that_goes_to_a_place_of_its_own_must_be_followed_by_the_rapid_to_the_start() {
+    let never = AtomicBool::new(false);
+    let input = at_its_own_place();
+    let text = |input: &Value| {
+        camlib::gcode::post_program(&input.to_string(), &never).map(|report| {
+            let report: Value = serde_json::from_str(&report).unwrap();
+            report["program"].as_str().unwrap().to_string()
+        })
+    };
+    // Block for block the program of a bound about the last tool.
+    let program = text(&input).unwrap();
+    assert_eq!(
+        program,
+        text(&serde_json::from_str(LATHE_REGROUP).unwrap()).unwrap()
+    );
+    let program: Vec<String> = program.lines().map(String::from).collect();
+    let machine = Machine::from_json(input["machine"].clone()).unwrap();
+    let context = Context {
+        id: 1,
+        operation: "op".into(),
+        kind: MoveKind::Rapid,
+    };
+    // Every T word, the first too, owes the rapid of X and Z to the start.
+    for (word, tool) in [("T0203", "t1"), ("T0404", "t2")] {
+        let mut decoder = Decoder::new(&machine, [20., 0., 5.], Default::default()).unwrap();
+        let at = program.iter().position(|l| l == word).unwrap();
+        // (A T word and its rapid are read in one call, as the post writes them.)
+        let mut i = 0;
+        while i < at {
+            let n = if program[i].starts_with('T') { 2 } else { 1 };
+            decoder.read(&program[i..i + n], Some(&context)).unwrap();
+            i += n;
+        }
+        let after = |blocks: &[&str]| {
+            let lines: Vec<String> = blocks.iter().map(|b| b.to_string()).collect();
+            decoder.clone().read(&lines, Some(&context))
+        };
+        let events = after(&[word, "G0 X40 Z5"]).unwrap();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [camlib::motion::Event::ToolChange { tool: read, position_after_mm, .. }]
+                    if read == tool && *position_after_mm == [20., 0., 5.]
+            ),
+            "{events:?}"
+        );
+        for blocks in [
+            &[word][..],
+            &[word, "G0 X40"],
+            &[word, "G0 Z5"],
+            &[word, "G1 X40 Z5 F100"],
+            &[word, "M3 S600"],
+            &[word, "G0 X30 Z5"],
+        ] {
+            let error = after(blocks).unwrap_err();
+            assert!(
+                error.contains(&format!("after the tool change to {tool:?}"))
+                    && error.contains("±5 mm, z ±5 mm (tool_change_tip_within_mm) of radius 60, z 80 mm")
+                    && error.contains("the start position, radius 20, z 5 mm"),
+                "{blocks:?}: {error}"
+            );
+        }
+    }
+
+    // The control's place is within its own travel, whatever the bound about
+    // it: the program is held to it where it goes itself (X 12..20, Z 2..5).
+    let mut travel = at_its_own_place();
+    travel["machine"]["tip_travel_mm"] = serde_json::json!([[0., -10., 0.], [20., 10., 5.]]);
+    text(&travel).unwrap();
+    travel["machine"]["tip_travel_mm"] = serde_json::json!([[0., -10., 0.], [19.9, 10., 5.]]);
+    assert!(text(&travel).unwrap_err().contains("travel"));
+
+    // Said whole, and of such a machine only.
+    for (key, value, said) in [
+        ("tool_change_tip_at_mm", Value::Null, "tool_change_tip_at_mm is (x radius, z)"),
+        ("tool_change_tip_within_mm", Value::Null, "camlib assumes neither"),
+        (
+            "tool_change_position_mode",
+            "preserve_carriage".into(),
+            "needs it, and only it",
+        ),
+    ] {
+        let mut machine = input["machine"].clone();
+        machine[key] = value;
+        let error = Machine::from_json(machine).unwrap_err();
+        assert!(error.contains(said), "{key}: {error}");
+    }
 }
 
 #[test]

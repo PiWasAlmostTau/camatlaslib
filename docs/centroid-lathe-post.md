@@ -65,6 +65,7 @@ the setup and on the machine (see
 | Moves no axis and only applies the new offset; the operator swaps the holder while the program waits (a quick-change tool post) | `TurnToolChange.carriage_kept()` and each `TurnToolSetting.carriage_to_tip_mm` | `tool_change_position_mode="preserve_carriage"`, each `ToolSetting.carriage_to_tip_mm` |
 | The same, with the offsets only in the control's Offset Library | `TurnToolChange.carriage_kept(tip_within_mm=(radius, z))` | `tool_change_position_mode="preserve_carriage"`, `tool_change_tip_within_mm=(radius, z)` |
 | Moves the carriage to a fixed machine X, Z | `TurnToolChange.machine_position(radius_mm, z_mm)` and each `carriage_to_tip_mm` | `"table"`, each `position_after_mm=change.tip_mm(setting)` |
+| The same, with the offsets only in the control's Offset Library | `TurnToolChange.machine_position(tip_at_mm=(radius, z), tip_within_mm=(radius, z))` ([within a bound](operations.md#a-machine-position-within-a-stated-bound)) | `"machine_position"`, `tool_change_tip_at_mm` and `tool_change_tip_within_mm` the same |
 
 A quick-change tool post whose macro moves nothing:
 
@@ -87,6 +88,15 @@ reference on the carriage, `(radius, z)` in millimetres along the program
 axes: the same geometry the control's Offset Library holds for the `T` word,
 stated to camlib in that form (X as a radius). With the carriage kept, only
 the differences between holders matter.
+
+After the program's first `T` word comes the rapid of X and Z to the start
+position (`T0101`, then `G0 X60 Z20`), whichever way the change is declared.
+camlib starts a program with its first tool there. Run again for the next part,
+the change finds the carriage where the last tool was put away, and where the
+macro moves no axis the first tool's tip is off the start by the difference of
+the two offsets. The first tool is checked over that way against the new bar,
+and a start too close is refused
+([The first tool on the next part](operations.md#the-first-tool-on-the-next-part)).
 
 The program text does not say where the tool is after `T0202`: the next
 block is an absolute move from wherever the change left the tool. With the
@@ -133,7 +143,8 @@ G0 X120 Z80        the blade's tip to the start position
 M3 S800
 ```
 
-That rapid is the one `G0` block here that may move both axes at once: the
+That rapid, and the same one after the first `T` word, are the only `G0`
+blocks here that may move both axes at once: the
 tool is not on a known line to begin with, and both axes have to be
 commanded under the new offset. camlib has checked the blade, insert and
 holder, everywhere in the box and so on every path the two axes can take to
@@ -141,8 +152,8 @@ the start position (see
 [The carriage kept within a stated bound](operations.md#the-carriage-kept-within-a-stated-bound)):
 a start position too close to the bar or the chuck for the bound is refused
 before any program is written. Read back, the block after a `T` word must
-be exactly this rapid; anything else is refused. The first tool of the
-program is the one mounted at the start and gets no such block. The
+be exactly this rapid; anything else is refused. The first tool's rapid is
+the same, and is checked over the same box, against the new bar. The
 premise is the same as with `carriage_to_tip_mm`: the tool-change macro
 moves no axis. Check that on your machine; camlib cannot.
 

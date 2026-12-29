@@ -21,6 +21,7 @@
 use crate::gcode::{Engine, LoweringOptions, Machine};
 use crate::motion::{Coolant, Event, Motion, Program, Vec3, WorkFrame};
 use crate::post_intent::Output;
+use crate::second_run::Unmodelled;
 use crate::stock::CancelSignal;
 use crate::stream::{
     DEFAULT_FRAME_LIMIT, GaugePose, InPlacePose, RunIdentity, StreamManifest, StreamProducer,
@@ -81,6 +82,9 @@ pub struct Report {
     pub unchecked: Vec<String>,
     /// The machine model check (#116), or its unchecked_machine report.
     pub machine: Value,
+    /// What the program rests on besides the machine's declaration, one
+    /// sentence each (`PostedProgram.premises`).
+    pub premises: Vec<String>,
     pub posting: Value,
 }
 #[derive(Serialize)]
@@ -240,6 +244,8 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
     };
 
     // The posted program replayed on the stock with the setup's checks.
+    let tool_change = replay_tool_change(&machine, &header)?;
+    let begins = first_tool_stands(&machine, tool_change.as_ref(), &chunks);
     let replay = StreamManifest {
         version: 1,
         run: RunIdentity {
@@ -251,12 +257,12 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
         // must start from the same material.
         initial_stock: manifest.initial_stock.clone(),
         tools: header.tools.clone(),
-        initial_position_mm: decoded_initial,
+        initial_position_mm: begins.unwrap_or(decoded_initial),
         sweep: manifest.sweep,
         operations: vec![],
         verification: (manifest.verification.clone())
             .map(|checks| checks.of_posted(&manifest.operations)),
-        tool_change: replay_tool_change(&machine, &header)?,
+        tool_change,
         rapid_retracts: true,
         rapid_descent_clearance_mm: None,
         turning: None,
@@ -358,9 +364,20 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
             });
         }
     }
+    // The avoid areas of the program's first moves, which the replayed ones
+    // do not have: a second run's way to its start keeps out of them.
+    let avoid = (manifest.operations.first())
+        .and_then(|op| op.limits())
+        .map_or(vec![], |limits| limits.avoid.clone());
+    // The machine itself starts where the setup does.
+    let from_start = StreamManifest {
+        initial_position_mm: decoded_initial,
+        ..replay
+    };
     let machine_report = check_machine(
         &machine,
-        &replay,
+        &from_start,
+        avoid,
         &engine.definition,
         &chunks,
         &journaled,
@@ -443,6 +460,7 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
             accepted: vec![],
             unchecked,
             machine: machine_report,
+            premises: engine.premises(),
             posting,
         });
     }
@@ -475,6 +493,7 @@ pub fn post(input: Input, run_id: String, cancel: &impl CancelSignal) -> Result<
         accepted,
         unchecked,
         machine: machine_report,
+        premises: engine.premises(),
         posting,
     })
 }
@@ -638,17 +657,46 @@ fn operation_events(updates: Vec<Update>, initial: Vec3, segmented: bool) -> Vec
                 if stage == "end" && held.is_none() && is_stop(&events) {
                     held = Some(std::mem::take(&mut events));
                 } else if stage == "begin" {
-                    // All-or-nothing modal continuation after a held stop.
+                    // Keep the spindle running across same-tool operations
+                    // (same work offset, pose and spindle direction), emitting
+                    // only a changed spindle speed and/or coolant mode.
+                    // Authoritative modal S/M3/M4 support: LinuxCNC 2.9 S/M3-M5
+                    // & M7-M9, Haas 96-8210 Rev N pp. 432-434, FANUC B-63844EN/02
+                    // ch. 9, SINUMERIK 808D 6FC5398-4DP10-0BA7, Centroid CNC12
+                    // ch. 13, A-LNC V01.02 pp. 3/9, GRBL 1.1h gcode.c, Carvera
+                    // (see docs/posts.md#same-tool-continuation). Direction
+                    // reversals (cw <-> ccw) keep the stop first; switching
+                    // between active coolant modes emits M9 first in gcode::post.
                     let begin = begin_modal(&events);
                     let h = held.take();
                     let m = begin.as_ref().map(|b| b.0.clone());
                     if h.is_some()
-                        && m.is_some()
-                        && m == modal
-                        && m.as_ref().map(|m| &m.1) == active.as_ref()
+                        && let Some(ref next) = m
+                        && let Some(ref prev) = modal
+                        && next.0 == prev.0
+                        && Some(&next.1) == active.as_ref()
                         && begin.as_ref().map(|b| b.1) == Some(position)
+                        && (next.2).1 == (prev.2).1
                     {
-                        events = vec![];
+                        let mut changed = vec![];
+                        if next.2 != prev.2
+                            && let Some(e) = events
+                                .iter()
+                                .find(|e| matches!(e, Event::Spindle { .. }))
+                                .cloned()
+                        {
+                            changed.push(e);
+                        }
+                        if next.3 != prev.3
+                            && let Some(e) = events
+                                .iter()
+                                .find(|e| matches!(e, Event::Coolant { .. }))
+                                .cloned()
+                        {
+                            changed.push(e);
+                        }
+                        modal = m;
+                        events = changed;
                     } else {
                         modal = m;
                         let mut all = h.unwrap_or_default();
@@ -866,10 +914,44 @@ fn replay_tool_change(
     })
 }
 
+/// `PostedRun._first_tool_stands`: where the program's own words have its
+/// first tool after a change to a table pose no word says exactly
+/// (`GCodeDecoder.stand_where_named`), up to half a step of the output beside
+/// it in X and Y. The replay's moves set out from there: the table holds the
+/// declared pose, which every later change to the tool leaves it at. None
+/// where the words say the pose.
+fn first_tool_stands(
+    machine: &Machine,
+    change: Option<&ToolChangePose>,
+    chunks: &[Output],
+) -> Option<Vec3> {
+    let Some(ToolChangePose::Table(table)) = change else {
+        return None;
+    };
+    let mut effects = (chunks.iter())
+        .flat_map(|o| &o.chunk.checked)
+        .filter_map(|c| c.control_effects.as_deref())
+        .flatten();
+    let (tool, at) = effects.find_map(|e| match e {
+        Event::ToolChange {
+            tool,
+            position_after_mm,
+            ..
+        } => Some((tool, *position_after_mm)),
+        _ => None,
+    })?;
+    let tip = *table.tips_mm.get(tool)?;
+    let half = 0.5 * machine.unit() * 10f64.powi(-(machine.decimals as i32));
+    let near = (0..2).all(|k| (at[k] - tip[k]).abs() <= half * (1. + 1e-9));
+    (at != tip && at[2] == tip[2] && near).then_some(at)
+}
+
 /// `PostedRun.check_machine`.
+#[allow(clippy::too_many_arguments)]
 fn check_machine(
     machine: &Machine,
     replay: &StreamManifest,
+    avoid: Vec<crate::limits::AvoidArea>,
     definition: &Value,
     chunks: &[Output],
     journaled: &impl Fn(&Output) -> bool,
@@ -877,20 +959,28 @@ fn check_machine(
     cancel: &impl CancelSignal,
 ) -> Result<Value, String> {
     let Some(model) = &machine.crash_model else {
+        let mut findings = vec![json!({
+            "kind": "unchecked_machine",
+            "bodies": ["machine", "program"],
+            "detail": "no declared machine crash model; supply Machine.crash_model or explicitly accept unchecked_machine",
+        })];
+        // The next run's way to its start needs no machine to be followed.
+        let mut again = Unmodelled::new(definition, replay.clone(), avoid);
+        for chunk in chunks.iter().filter(|c| journaled(c)) {
+            again.take(&chunk.chunk.lines, &chunk.chunk.checked);
+        }
+        findings.extend(again.findings(cancel));
         return Ok(json!({
             "status": "unchecked_machine",
             "complete": false,
-            "findings": [{
-                "kind": "unchecked_machine",
-                "bodies": ["machine", "program"],
-                "detail": "no declared machine crash model; supply Machine.crash_model or explicitly accept unchecked_machine",
-            }],
+            "findings": findings,
         }));
     };
     let model: crate::machine::Model =
         serde_json::from_value(model.clone()).map_err(|e| format!("machine model: {e}"))?;
     // Configuration errors are actionable errors, never clear results.
     let mut session = crate::machine::Session::new(model, replay.clone(), definition, cancel)?;
+    session.keep_off(avoid);
     let result = (|| {
         for chunk in chunks.iter().filter(|c| journaled(c)) {
             // With its posted blocks: an axis no block commanded since a
@@ -1103,5 +1193,466 @@ mod refusal_words {
         };
         assert!(!leaves_travel(&contact));
         assert_eq!(describe(&contact), "holder_collision vise");
+    }
+}
+
+#[cfg(test)]
+mod operation_events_tests {
+    use super::*;
+    use crate::motion::SpindleDirection;
+
+    const POS: Vec3 = [0., 0., 10.];
+
+    #[allow(clippy::too_many_arguments)]
+    fn op(
+        id: &str,
+        offset: u8,
+        tool: &str,
+        number: u32,
+        length_register: u32,
+        pose: Vec3,
+        rpm: f64,
+        direction: SpindleDirection,
+        coolant: Coolant,
+    ) -> [Update; 2] {
+        [
+            Update::Operation {
+                operation: id.into(),
+                stage: "begin".into(),
+                events: vec![
+                    Event::WorkOffset { number: offset },
+                    Event::ToolChange {
+                        tool: tool.into(),
+                        number,
+                        length_register,
+                        position_after_mm: pose,
+                    },
+                    Event::Spindle { rpm, direction },
+                    Event::Coolant { mode: coolant },
+                ],
+            },
+            Update::Operation {
+                operation: id.into(),
+                stage: "end".into(),
+                events: vec![
+                    Event::Coolant { mode: Coolant::Off },
+                    Event::Spindle { rpm: 0., direction },
+                ],
+            },
+        ]
+    }
+
+    fn events_of(items: &[Item]) -> Vec<&Event> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Event(e) => Some(e.as_ref()),
+                Item::Boundary(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn identical_same_tool_ops_omit_stop_and_restart() {
+        let mut updates = Vec::new();
+        updates.extend(op(
+            "a",
+            1,
+            "d5",
+            1,
+            1,
+            POS,
+            6000.,
+            SpindleDirection::Cw,
+            Coolant::Flood,
+        ));
+        updates.extend(op(
+            "b",
+            1,
+            "d5",
+            1,
+            1,
+            POS,
+            6000.,
+            SpindleDirection::Cw,
+            Coolant::Flood,
+        ));
+        let items = operation_events(updates, POS, false);
+        let events = events_of(&items);
+        // One WorkOffset, one ToolChange, one Spindle(6000), one Coolant(Flood),
+        // then only the final Coolant(Off) and Spindle(0).
+        assert_eq!(
+            events,
+            vec![
+                &Event::WorkOffset { number: 1 },
+                &Event::ToolChange {
+                    tool: "d5".into(),
+                    number: 1,
+                    length_register: 1,
+                    position_after_mm: POS,
+                },
+                &Event::Spindle {
+                    rpm: 6000.,
+                    direction: SpindleDirection::Cw,
+                },
+                &Event::Coolant {
+                    mode: Coolant::Flood,
+                },
+                &Event::Coolant { mode: Coolant::Off },
+                &Event::Spindle {
+                    rpm: 0.,
+                    direction: SpindleDirection::Cw,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn rpm_increase_decrease_coolant_switch_and_combined_changes_keep_spindle_on() {
+        let mut updates = Vec::new();
+        // 6000 flood -> 8000 flood (RPM increase) -> 8000 mist (flood -> mist)
+        // -> 4000 flood (simultaneous RPM decrease + mist -> flood)
+        // -> 4000 off (coolant off) -> 4000 off (no-op after modal update)
+        updates.extend(op(
+            "a",
+            1,
+            "d5",
+            1,
+            1,
+            POS,
+            6000.,
+            SpindleDirection::Cw,
+            Coolant::Flood,
+        ));
+        updates.extend(op(
+            "b",
+            1,
+            "d5",
+            1,
+            1,
+            POS,
+            8000.,
+            SpindleDirection::Cw,
+            Coolant::Flood,
+        ));
+        updates.extend(op(
+            "c",
+            1,
+            "d5",
+            1,
+            1,
+            POS,
+            8000.,
+            SpindleDirection::Cw,
+            Coolant::Mist,
+        ));
+        updates.extend(op(
+            "d",
+            1,
+            "d5",
+            1,
+            1,
+            POS,
+            4000.,
+            SpindleDirection::Cw,
+            Coolant::Flood,
+        ));
+        updates.extend(op(
+            "e",
+            1,
+            "d5",
+            1,
+            1,
+            POS,
+            4000.,
+            SpindleDirection::Cw,
+            Coolant::Off,
+        ));
+        updates.extend(op(
+            "f",
+            1,
+            "d5",
+            1,
+            1,
+            POS,
+            4000.,
+            SpindleDirection::Cw,
+            Coolant::Off,
+        ));
+        let items = operation_events(updates, POS, false);
+        let events = events_of(&items);
+        assert_eq!(
+            events,
+            vec![
+                &Event::WorkOffset { number: 1 },
+                &Event::ToolChange {
+                    tool: "d5".into(),
+                    number: 1,
+                    length_register: 1,
+                    position_after_mm: POS,
+                },
+                &Event::Spindle {
+                    rpm: 6000.,
+                    direction: SpindleDirection::Cw,
+                },
+                &Event::Coolant {
+                    mode: Coolant::Flood,
+                },
+                // b: RPM increase only
+                &Event::Spindle {
+                    rpm: 8000.,
+                    direction: SpindleDirection::Cw,
+                },
+                // c: flood -> mist only
+                &Event::Coolant {
+                    mode: Coolant::Mist,
+                },
+                // d: simultaneous RPM decrease + mist -> flood (spindle then coolant)
+                &Event::Spindle {
+                    rpm: 4000.,
+                    direction: SpindleDirection::Cw,
+                },
+                &Event::Coolant {
+                    mode: Coolant::Flood,
+                },
+                // e: coolant off only
+                &Event::Coolant { mode: Coolant::Off },
+                // f: identical to e -> nothing emitted
+                // final stop
+                &Event::Coolant { mode: Coolant::Off },
+                &Event::Spindle {
+                    rpm: 0.,
+                    direction: SpindleDirection::Cw,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn direction_reversal_stops_spindle_before_reversing() {
+        let mut updates = Vec::new();
+        updates.extend(op(
+            "cw",
+            1,
+            "d5",
+            1,
+            1,
+            POS,
+            6000.,
+            SpindleDirection::Cw,
+            Coolant::Flood,
+        ));
+        updates.extend(op(
+            "ccw",
+            1,
+            "d5",
+            1,
+            1,
+            POS,
+            6000.,
+            SpindleDirection::Ccw,
+            Coolant::Flood,
+        ));
+        let items = operation_events(updates, POS, false);
+        let events = events_of(&items);
+        let stop_idx = events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    Event::Spindle {
+                        rpm,
+                        direction: SpindleDirection::Cw
+                    } if *rpm == 0.
+                )
+            })
+            .expect("missing spindle stop before reversal");
+        let ccw_idx = events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    Event::Spindle {
+                        rpm,
+                        direction: SpindleDirection::Ccw
+                    } if *rpm == 6000.
+                )
+            })
+            .expect("missing CCW spindle start");
+        assert!(stop_idx < ccw_idx);
+        // Same tool and pose, so the second ToolChange is still omitted, while
+        // the stop/restart around reversal is preserved.
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::ToolChange { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn work_offset_change_stops_spindle_before_work_offset() {
+        let mut updates = Vec::new();
+        updates.extend(op(
+            "g54",
+            1,
+            "d5",
+            1,
+            1,
+            POS,
+            6000.,
+            SpindleDirection::Cw,
+            Coolant::Flood,
+        ));
+        updates.extend(op(
+            "g55",
+            2,
+            "d5",
+            1,
+            1,
+            POS,
+            6000.,
+            SpindleDirection::Cw,
+            Coolant::Flood,
+        ));
+        let items = operation_events(updates, POS, false);
+        let events = events_of(&items);
+        let stop_idx = events
+            .iter()
+            .position(|e| matches!(e, Event::Spindle { rpm, .. } if *rpm == 0.))
+            .expect("missing spindle stop before work offset change");
+        let g55_idx = events
+            .iter()
+            .position(|e| matches!(e, Event::WorkOffset { number: 2 }))
+            .expect("missing G55 work offset");
+        assert!(stop_idx < g55_idx);
+    }
+
+    #[test]
+    fn changed_tool_number_length_register_or_pose_stops_spindle_before_tool_change() {
+        for (label, next_number, next_h, next_pose) in [
+            ("changed tool number", 2, 1, POS),
+            ("changed length register", 1, 2, POS),
+            ("declared pose reset", 1, 1, [5., 0., 10.]),
+        ] {
+            let mut updates = Vec::new();
+            updates.extend(op(
+                "a",
+                1,
+                "d5",
+                1,
+                1,
+                POS,
+                6000.,
+                SpindleDirection::Cw,
+                Coolant::Flood,
+            ));
+            updates.extend(op(
+                "b",
+                1,
+                "d5",
+                next_number,
+                next_h,
+                next_pose,
+                6000.,
+                SpindleDirection::Cw,
+                Coolant::Flood,
+            ));
+            let items = operation_events(updates, POS, false);
+            let events = events_of(&items);
+            let stop_idx = events
+                .iter()
+                .position(|e| matches!(e, Event::Spindle { rpm, .. } if *rpm == 0.))
+                .unwrap_or_else(|| panic!("{label}: missing spindle stop"));
+            let second_tc = events
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| matches!(e, Event::ToolChange { .. }))
+                .nth(1)
+                .map(|(i, _)| i)
+                .unwrap_or_else(|| panic!("{label}: missing second tool change"));
+            assert!(
+                stop_idx < second_tc,
+                "{label}: spindle must stop before the second tool change"
+            );
+        }
+    }
+
+    #[test]
+    fn segmented_runs_retain_stop_and_start_across_boundary() {
+        let mut updates = Vec::new();
+        updates.extend(op(
+            "a",
+            1,
+            "d5",
+            1,
+            1,
+            POS,
+            6000.,
+            SpindleDirection::Cw,
+            Coolant::Flood,
+        ));
+        updates.extend(op(
+            "b",
+            1,
+            "d5",
+            1,
+            1,
+            POS,
+            6000.,
+            SpindleDirection::Cw,
+            Coolant::Flood,
+        ));
+        let items = operation_events(updates, POS, true);
+        let boundary_idx = items
+            .iter()
+            .position(|item| matches!(item, Item::Boundary(id) if id == "a"))
+            .expect("missing segment boundary after op a");
+        let first_stop = items
+            .iter()
+            .position(|item| matches!(item, Item::Event(e) if matches!(e.as_ref(), Event::Spindle { rpm, .. } if *rpm == 0.)))
+            .expect("missing spindle stop before segment boundary");
+        let second_start = items[boundary_idx + 1..]
+            .iter()
+            .position(|item| matches!(item, Item::Event(e) if matches!(e.as_ref(), Event::Spindle { rpm, .. } if *rpm == 6000.)))
+            .expect("missing spindle restart after segment boundary");
+        assert!(first_stop < boundary_idx);
+        assert!(second_start < items.len() - boundary_idx - 1);
+    }
+
+    #[test]
+    fn zero_rpm_operation_is_not_merged() {
+        let mut updates = Vec::new();
+        updates.extend(op(
+            "cut",
+            1,
+            "d5",
+            1,
+            1,
+            POS,
+            6000.,
+            SpindleDirection::Cw,
+            Coolant::Flood,
+        ));
+        updates.extend(op(
+            "non_spinning",
+            1,
+            "d5",
+            1,
+            1,
+            POS,
+            0.,
+            SpindleDirection::Cw,
+            Coolant::Off,
+        ));
+        let items = operation_events(updates, POS, false);
+        let events = events_of(&items);
+        let stops = events
+            .iter()
+            .filter(|e| matches!(e, Event::Spindle { rpm, .. } if *rpm == 0.))
+            .count();
+        // End of 'cut' + begin of 'non_spinning' + end of 'non_spinning'.
+        assert_eq!(stops, 3);
     }
 }

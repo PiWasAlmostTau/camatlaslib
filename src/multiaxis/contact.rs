@@ -18,9 +18,13 @@
 //! facet and turns by about as much on the way to its corners, so twice the
 //! spread is the size of the error. A cutter set by a normal that is off by
 //! `d` enters the surface by at most about `d^2 / (2 k)`, `k` the least
-//! curvature of the cutter's fit (8.2). Nothing relies on either number: the
-//! placement measures that depth on the mesh itself and lifts the cutter out
-//! of it, and every move is proven against the mesh.
+//! curvature of the cutter's fit (8.2). Where the cutter fits exactly, as a
+//! ball in a groove of its own radius, `k` is 0 and there is no such bound: it
+//! enters the wall by about its radius times `d`, so a curve down such a
+//! groove needs its normals given (`ContactCurve::normals`). Nothing relies on
+//! any of these numbers: the placement measures that depth on the mesh itself
+//! and lifts the cutter off the facets or refuses it (8.4), and every move is
+//! proven against the mesh.
 use super::{along, cross, distance, dot, norm, square_to, sub, tangent, unit};
 use crate::{
     kinematics::angle_between, motion::Vec3, stock::CancelSignal, surface::SurfaceMesh,
@@ -37,6 +41,10 @@ pub struct Contact {
     pub normal: Vec3,
     /// Unit feed direction, square to the normal.
     pub feed: Vec3,
+    /// A groove may not come out here through a side that leans under the
+    /// surface farther than its cutter leans out (`groove`, claim 4).
+    #[serde(skip)]
+    pub closed: bool,
 }
 impl Contact {
     /// The contact at `point` going along `direction`, whose part along the
@@ -46,6 +54,7 @@ impl Contact {
             point,
             normal,
             feed: tangent(direction, normal)?,
+            closed: false,
         })
     }
     /// The tool axis at this lead and tilt (radians, 8.1): lead leans the

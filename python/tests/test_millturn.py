@@ -3,12 +3,14 @@ engraved round its diameter in one job; posted for LinuxCNC (C a rotary axis) an
 back, and refused when one mode word is wrong. Positions are checked here from the words of the program by arithmetic
 of the test's own."""
 
+from dataclasses import replace
 import importlib.util
 import json
 import itertools
 import math
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 import camlib
@@ -37,6 +39,7 @@ from camlib.planar import Boundary, Component, PlanarRegion
 from camlib.playback import Cursor, Player, RecordedRun
 from camlib.simulation import SimulationError
 from camlib.tools import BoringBar, Cutter, HolderSection, ToolAssembly
+from camlib.turning import TurnToolChange
 from test_deep_levels import mill as deep_mill, pocket_part
 from test_turning import SHAFT, cnmg
 
@@ -116,6 +119,9 @@ def job(*operations, on=None, **changes):
         cell_size_mm=0.5,
         tolerance_mm=0.005,
     )
+    if "crash_model" not in changes:
+        # The machine model calibrates every tool. Without one the job says how far apart their tips are.
+        values["tool_change"] = TurnToolChange.carriage_kept(tip_within_mm=(5, 10))
     values.update(changes)
     return MillTurnJob(**values)
 
@@ -414,6 +420,43 @@ class MillTurnTest(unittest.TestCase):
         refused(plan, haas(), "interpolation", interpolate=without("G112"))
         refused(plan, haas(), "interpolation", interpolate=without("G113"))
 
+    def test_every_program_says_its_path_mode_and_is_refused_without_it(self):
+        # A Haas rounds a corner by up to Setting 85 without G61 (96-8910 rev. T, p. 328 and 452), and LinuxCNC blends
+        # in G64: the path that was checked is the programmed one.
+        def moves(line):
+            return line.split()[0] in ("G0", "G1", "G2", "G3", "G32", "G33", "G33.1", "G95", "G195")
+
+        face, rough, finish = turned()
+        drilled = hole("cross-hole", "cross", ((0, -10),), -12, Radial((0,)))
+        on = axes(**HAAS_AXES)
+        square = [[(-5, -5), (5, -5), (5, 5), (-5, 5), (-5, -5)]]
+        polar = trace("square", "face", square, 0, -1, 3, Face(path="polar"))
+        for machine, plan, times in (
+            (haas(), job(*turned(), drilled, polar, on=on).plan(), 1),
+            # Said again after the configuration's own blocks, which may leave another mode behind.
+            (linuxcnc(), job(face, rough, drilled, finish).plan(), 3),
+        ):
+            with self.subTest(machine.name):
+                lines = plan.post(machine).text.splitlines()
+                self.assertEqual(lines.count("G61"), times)
+                self.assertFalse(any("G64" in line.split() for line in lines))
+                self.assertLess(lines.index("G61"), next(i for i, line in enumerate(lines) if moves(line)))
+                for i in (i for i, line in enumerate(lines) if line in ("M428", "M429")):
+                    self.assertEqual(lines[i + 1], "G61")
+                # Without one of them, or with the blending mode in its place, the program is not read.
+                for n in range(times):
+                    at = [i for i, line in enumerate(lines) if line == "G61"][n]
+                    for text in ([], ["G64"]):
+                        decoder = machine.decoder(machine, (40, 0, 20))
+                        with self.assertRaisesRegex(ValueError, "moves without G61|G64"):
+                            for line in [*lines[:at], *text, *lines[at + 1 :]]:
+                                decoder.read(line)
+                # As posted it is, line by line.
+                decoder = machine.decoder(machine, (40, 0, 20))
+                for line in lines:
+                    decoder.read(line)
+                self.assertTrue(decoder.ended)
+
     def test_a_line_on_the_face_by_c_and_x_is_on_the_line(self):
         line = trace("line", "face", [[(-9, 5), (11, 5)]], 0, -1, 3, Face((30,), path="joints"))
         plan = job(*turned(), line).plan()
@@ -564,6 +607,35 @@ class MillTurnTest(unittest.TestCase):
         self.assertLess(posted.furthest_mm, 0.005)
         self.assertTrue(any("Y" in words(line) for line in posted.text.splitlines()))
 
+    def test_an_arc_is_written_only_where_its_words_make_a_circle(self):
+        # Part of a ring engraved on the diameter with C held: its centre and its ends fall between the words of three
+        # decimals. An arc whose ends are 0.001 mm apart in radius was written, and refused as the program was run again.
+        tool, on = TOOLS[4].tool, axes(y_travel_mm=(-40, 40))
+        start = (3.3 * math.cos(math.radians(20)), -9.1234 + 3.3 * math.sin(math.radians(20)))
+        arcs = tuple(camlib.TraceArc((0, -9.1234), sweep) for sweep in (73, 41.7, 102.9))
+        ring = trace("ring", tool, [[start]], 10, 9.6, 25, Radial((180,)))
+        ring = replace(ring, op=replace(ring.op, paths=(TracePath(start, arcs),)))
+        plan = job(*turned(), ring, on=on).plan()
+        planned = [e["block"]["curve"] for e in plan.events if e["kind"] == "block"]
+        self.assertGreaterEqual(sum(c["kind"] == "arc" for c in planned), 3)
+        for machine in (linuxcnc(on, decimals=3), linuxcnc(on, decimals=4)):
+            with self.subTest(decimals=machine.decimals):
+                posted = plan.post(machine)
+                self.assertLess(posted.furthest_mm, 0.005)
+                at, near = {"Y": 0.0, "Z": 0.0}, 0
+                for line in posted.text.splitlines():
+                    said = {w[0]: float(w[1:]) for w in line.split() if w[0] in "YZJK"}
+                    to = {axis: said.get(axis, at[axis]) for axis in "YZ"}
+                    if line.split()[0] in ("G2", "G3") and "J" in said:
+                        centre = at["Y"] + said["J"], at["Z"] + said["K"]
+                        ends = [math.hypot(p["Y"] - centre[0], p["Z"] - centre[1]) for p in (at, to)]
+                        self.assertLess(abs(ends[0] - ends[1]), 1e-5, line)
+                    if line.startswith(("G1", "G2", "G3")) and "Y" in said:
+                        self.assertAlmostEqual(math.hypot(to["Y"], to["Z"] + 9.1234), 3.3, delta=0.005)
+                        near += 1
+                    at = to
+                self.assertGreater(near, 2)
+
     def test_turning_follows_milling_and_posts(self):
         face, rough, finish = turned()
         plan = job(face, rough, hole("cross-hole", "cross", ((0, -10),), -12, Radial((0,))), finish).plan()
@@ -579,6 +651,28 @@ class MillTurnTest(unittest.TestCase):
         line = trace("line", "face", [[(-4, 0), (4, 0)]], 0, -1, 3, Face())
         with self.assertRaisesRegex(ValueError, "the tailstock"):
             job(*turned(), line, on=axes(bodies=(centre,))).plan()
+
+    def test_a_haas_speed_above_an_earlier_g50_lifts_it_first(self):
+        # "The control will not allow the spindle to exceed the S address value" of the last G50, G96 or not
+        # (96-8910 rev. T, p. 326): a drill after a cut held to 1500 rpm would run at 1500.
+        post = object.__new__(HAAS.HaasMillTurnPost)
+        post.machine = SimpleNamespace(max_spindle_rpm=4000, output_units="mm")
+        post.limit_rpm, post.surface = None, False
+        steady = dict(direction="cw", rpm=1200)
+        self.assertEqual(post.on_spindle(steady), ["G97 S1200 M3"])
+        cut = dict(m_min=200, max_rpm=1500, direction="cw")
+        self.assertEqual(post.on_surface_speed(cut), ["G50 S1500", "G96 S200 M3"])
+        self.assertEqual(post.on_spindle(dict(steady, rpm=2400)), ["G97", "G50 S4000", "G97 S2400 M3"])
+        self.assertEqual(post.on_spindle(dict(steady, rpm=3000)), ["G97 S3000 M3"])
+        self.assertEqual(post.on_surface_speed(cut), ["G50 S1500", "G96 S200 M3"])
+        self.assertEqual(post.on_spindle(steady), ["G97 S1200 M3"])
+        # Read back, a program that leaves the limit in force is refused.
+        decoder = object.__new__(HAAS.HaasMillTurnDecoder)
+        decoder.machine = SimpleNamespace(c_axis_codes=("M154", "M155"), output_units="mm")
+        decoder.css, decoder.css_limit, decoder.c_axis = None, 1500.0, False
+        self.assertEqual(decoder.spindle(["G97", "M3"], {"S": 1200.0}, None)[0]["rpm"], 1200)
+        with self.assertRaisesRegex(ValueError, "held to the last G50 S .1500.: S2400 is above it"):
+            decoder.spindle(["G97", "M3"], {"S": 2400.0}, None)
 
     def test_a_haas_lathe_refuses_what_its_manual_rules_out(self):
         on = axes(**HAAS_AXES)
@@ -890,6 +984,8 @@ class MillTurnTest(unittest.TestCase):
         text = plan.post(linuxcnc()).text
         lines = text.splitlines()
         self.assertEqual(lines[lines.index("G43 H5") + 1], "G0 X80 Z20")
+        # The first tool too: run again, the change finds the turret with the last tool's tip at the start.
+        self.assertEqual(lines[lines.index("G43 H1") + 1], "G0 X80 Z20")
         base = LINUXCNC.LinuxCNCMillTurnPost
 
         class Wrong(base):
@@ -929,6 +1025,79 @@ class MillTurnTest(unittest.TestCase):
                 posted.export(path)
             self.assertFalse(path.exists())
             self.assertTrue(posted.export(path, accept={"unchecked_machine"}).exists())
+
+    def test_a_program_says_where_its_changes_leave_each_new_tool(self):
+        # The turret turns where it stands (Haas 96-8910 rev. T, p. 172 and 385), so the new tip is off by the two
+        # tools' offsets, and the rapid the post writes from there is checked by what the job states.
+        operations = (*turned(), hole("cross-hole", "cross", ((0, -10),), -12, Radial((90,))))
+        kept, at = TurnToolChange.carriage_kept, TurnToolChange.machine_position
+        for control, on in ((linuxcnc, axes()), (haas, axes(**HAAS_AXES))):
+            with self.subTest(control.__name__):
+                with self.assertRaisesRegex(ValueError, r"changes tools \(cnmg, cross\).*nothing says where"):
+                    job(*operations, on=on, tool_change=None).plan().post(control(on))
+                # One tool is where it was.
+                job(*turned(), on=on, tool_change=None).plan().post(control(on))
+                # The words are the same whatever is stated, and with the machine declared nothing more is asked.
+                text = job(*operations, on=on).plan().post(control(on)).text
+                modelled = job(*operations, on=on, crash_model=lathe(on, (40, 20))).plan().post(control(on))
+                self.assertEqual(modelled.text, text)
+                tools = (camlib.TurnToolSetting(cnmg(), 1, 1, carriage_to_tip_mm=(-60, -40)),)
+                live = (LiveTool(TOOLS[0].tool, 5, 5, "radial", carriage_to_tip_mm=(-70, -20)),)
+                exact = job(*operations, on=on, tools=tools, live_tools=live, tool_change=kept())
+                self.assertEqual(exact.plan().post(control(on)).text, text)
+        # Where the control goes to a place of its own first (Settings 337 to 339, p. 475) the machine says so too.
+        fixed = replace(exact, tool_change=at(100, 60)).plan()
+        with self.assertRaisesRegex(ValueError, "turns the turret where it stands"):
+            fixed.post(haas())
+        self.assertEqual(fixed.post(haas(tool_change_in_place=False)).text, text)
+        with self.assertRaisesRegex(ValueError, "takes it to a place of its own"):
+            exact.plan().post(haas(tool_change_in_place=False))
+        with self.assertRaisesRegex(ValueError, "TurnToolChange.machine_position"):
+            job(*operations, on=on, tool_change=None).plan().post(haas(tool_change_in_place=False))
+        # The offsets only in the control: where a tip is there, and how far any other's can be from it.
+        within = at(tip_at_mm=(60, 45), tip_within_mm=(15, 20))
+        bounded = job(*operations, on=on, tool_change=within).plan()
+        self.assertEqual(bounded.post(haas(tool_change_in_place=False)).text, text)
+        with self.assertRaisesRegex(ValueError, "turns the turret where it stands"):
+            bounded.post(haas())
+        # Such a control goes there for the first tool too, whether or not another follows.
+        with self.assertRaisesRegex(ValueError, "takes the turret to a place of its own for each tool change"):
+            job(*turned(), on=on, tool_change=None).plan().post(haas(tool_change_in_place=False))
+        beside = at(tip_at_mm=(60, -20), tip_within_mm=(45, 5))
+        way = 'tool change to "cnmg".*from where the control changes tools.*tip_within_mm'
+        with self.assertRaisesRegex(ValueError, way):
+            job(*turned(), on=on, tool_change=beside).plan()
+        with self.assertRaisesRegex(TypeError, "TurnToolChange"):
+            job(*operations, tool_change="carriage_kept").plan()
+
+    def test_a_tool_change_too_close_to_the_work_is_refused_for_every_station(self):
+        # The start is 20 off the bar and 18 before its front. A tool 25 closer both ways stands in the bar.
+        cross = hole("cross-hole", "cross", ((0, -10),), -12, Radial((90,)))
+        face = hole("face-hole", "face", ((5, 0),), -3, Face(), clearance=5)
+        wide = TurnToolChange.carriage_kept(tip_within_mm=(25, 25))
+        # Run again, the program finds its first tool that far from the last one, and a new bar.
+        with self.assertRaisesRegex(ValueError, 'run again for the next part.*"cnmg".*new bar.*tip_within_mm'):
+            job(*turned(), cross, tool_change=wide).plan()
+        for operation, tool, station in ((cross, TOOLS[0].tool, "radial"), (face, TOOLS[3].tool, "axial")):
+            with self.subTest(station):
+                number = 5 if station == "radial" else 8
+                settings = dict(
+                    tools=(camlib.TurnToolSetting(cnmg(), 1, 1, carriage_to_tip_mm=(-60, -40)),),
+                    tool_change=TurnToolChange.carriage_kept(),
+                )
+
+                def offset(radius, z):
+                    return (LiveTool(tool, number, number, station, carriage_to_tip_mm=(radius, z)),)
+
+                # The new tip at (5, -5), in the shaft of radius 10 that is turned by then.
+                with self.assertRaisesRegex(ValueError, f'tool change to "{tool.id}".*stock.*carriage_to_tip_mm'):
+                    job(*turned(), operation, live_tools=offset(-95, -65), **settings).plan()
+                # Out at (65, 45) it is clear, and the lathe tool is at (15, -5) in the new bar when it is run again.
+                with self.assertRaisesRegex(ValueError, 'run again.*"cnmg"'):
+                    job(*turned(), operation, live_tools=offset(-35, -15), **settings).plan()
+                job(*turned(), operation, live_tools=offset(-65, -35), **settings).plan()
+                with self.assertRaisesRegex(ValueError, "LiveTool\\(carriage_to_tip_mm="):
+                    job(*turned(), operation, **settings).plan()
 
     def test_a_long_tool_beside_the_one_that_cuts_is_named(self):
         # A drill 45 long points at the chuck 12 degrees from the turning tool, as far out on the turret: facing to the

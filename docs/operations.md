@@ -2312,7 +2312,7 @@ op = Trace("step", tool, (edge,), top_z_mm=10, depth_z_mm=8.5,
 - Refused, with the path and segment named, rather than cut differently: an
   arc curving towards the cutter that is not larger than the offset; a segment
   the cutter cannot reach at this offset (a notch or corner tighter than the
-  cutter); a path that folds back on itself or passes closer to itself than
+  cutter) by more than 16 times `tolerance_mm`; a path that folds back on itself or passes closer to itself than
   the offset; a closed path (use `Contour`); a cutter that is not a flat end
   mill; a negative allowance. Use a smaller tool or allowance, or split the
   path.
@@ -4387,7 +4387,8 @@ passes run into a corner) a leading tool turns half round it.
   thinner than a cell's rise on a slope is not seen.
 
 A drill, a chamfer mill, a dovetail and an indexable cutter have no round or
-rim to set on a surface and are refused. A cutter that does not cut at its
+rim to set on a surface and are refused; a chamfer mill or V-bit cuts
+[grooves](#engraving-and-v-grooves-depth_mm) instead. A cutter that does not cut at its
 centre is refused where its centre would come down in stock.
 
 ### Along an edge: `MultiaxisContour`
@@ -4398,6 +4399,76 @@ normal is that face's. On a sharp edge to be broken there is none between the
 two faces, so give it: `ContactCurve(points, normals)` with the direction
 halfway between them. With `rest_threshold_mm` it cleans the inside corners a
 larger cutter left.
+
+A half-round groove is cut whole in one pass by a ball of its own radius: the
+curve down its bottom, `SurfaceAxis()`, and the normals given
+(`ContactCurve(points, normals)`), for the ones a mesh gives are not exact enough
+for a cutter that touches both walls. The mesh's facets stand in such a ball by up to
+their error, and that is allowed for, measured square to the wall
+([8.4](multi-axis.md#84-the-global-check)); a ball too large for the groove by more
+than that and a quarter of `path_error_mm` is refused with how deep it would cut. Give the
+mesh a `surface_error_mm` of half of `path_error_mm` or less.
+
+### Engraving and V grooves: `depth_mm`
+
+```python
+line = MultiaxisContour(
+    "scale", ChamferMill("v60", angle=60, tip_diameter=0.1, diameter=6, ...), surface,
+    curves=[points_on_the_surface],
+    axis=SurfaceAxis(),            # square to the surface all along
+    depth_mm=0.3, width_error_mm=0.03,
+    clearance_z_mm=60, part=rest_of_the_part, clearance_mm=1, retract_mm=2, ...
+)
+```
+
+With `depth_mm` the curves are cut into the surface as grooves, with a pointed
+cutter (`ChamferMill`: a V-bit, an engraving or a chamfer mill, sharp or with a
+small flat). Its lowest point runs `depth_mm` under the surface, measured square
+to it. `axis` leans it as it leans any other tool; `SurfaceAxis()` stands it
+square to the surface.
+
+The groove meant is the one that cutter leaves in a flat face at that depth and
+lean: `tip_diameter + 2 depth tan(angle / 2)` wide when it stands square. What is
+proven of the one cut (the mathematics is [8.7](multi-axis.md#87-multi-axis-contouring)):
+
+- **Depth**: within `path_error_mm`, and the mesh's own `surface_error_mm`, all along,
+  between the contacts too.
+- **Width**: each edge within `width_error_mm` of where it is in the flat face, measured
+  from the line the tool follows (within `path_error_mm` of the curve), and
+  all of the surface between them gone. You have to give it: where a surface bends
+  across the groove its edges come nearer (over a round) or farther (in a hollow),
+  by about `x^2 tan(angle / 2) / 2R` at `x` from the middle, and only you know what
+  the engraving can bear. A place that needs more is refused with the number it
+  needs. It must be less than half the groove's width.
+- **Nothing else**: the cutter goes through that opening of the surface and stays
+  off the rest of the surface and `part`; neck, shank and holder keep `clearance_mm`.
+  A groove may run out through the side of the part. Where that side leans under the
+  surface farther than the cutter's point leans out, lead the curve out to the edge and
+  square to it: the groove is cut where all of it goes out over the edge, and refused where
+  it would come out through the side and leave some of the edge standing. It may not come
+  out at the far side of a thin part, cut what stands under such a side, or run into a wall beside
+  it. `part`'s facets too are counterclockwise seen from outside: that tells its sides
+  from its far side.
+
+At the ends of a curve, and on the outside of a corner in it, the groove has the
+round of the cutter. A tool that leads or trails opens it to its full width a
+little beside its point, so its ends are narrower by that much.
+
+Refused by name: a cutter without a point; a groove deeper than the cone
+reaches; a tool leaning so far that the side of its point lies on the surface or
+one side of the groove would lean under it; a surface hollow along the curve as
+tightly as the groove is deep; `stock_to_leave_mm`, `rest_threshold_mm`,
+`link_within_mm` and normals of the curves' own, which say nothing of a groove.
+With `avoid_tilt_deg` or smoothing the tool turns only as far as the edges stay
+within `width_error_mm`. `unreachable="leave"` cuts the rest and reports what it
+left, as ever.
+
+The groove is cut in one pass; for a deep one give the operation more than once,
+deeper each time. The report's `groove` has the width (least and greatest, as the
+tool leans) and the most the depth and the edges are off. A finished part
+(`SolidCheck`) that the stock is compared with needs the groove in it: against one
+without, the groove is a gouge.
+
 ## Round a rotary axis: `Wrap`, `RotaryRoughing`, `RotaryFinishing`
 
 The part turns about a line of it while the tool, along the line's radius,
@@ -5572,7 +5643,30 @@ cut = BevelCut("bevel", torch, parts,
   `beam_through_mm` give it. Take the kerf, heights and the bevel's own
   `feed_mm_min` for that thickness. The feed is along the sheet's top: on an
   arc the nozzle, on another radius, is given the feed that makes it so.
-- **The kerf in three dimensions.** The tool's `kerf_width` is square to the
+- **One kerf or one for each angle.** A beam that leans goes through more
+  plate, and a laser's kerf there is not the upright one's.
+  `LaserHead(kerf_width=0.25, leaning_kerfs={30: 0.32, 45: 0.41})` (and
+  `Torch`) declares the kerf by the beam's angle from the vertical, square to
+  the beam: each pass is offset by its own, every move is proven clear with the
+  widest it has on the way, and the simulated sheet is cut by the same. With any
+  declared, a pass at an angle without one is refused by name. Where the head
+  turns from one angle to another, at corners, the kerf is taken to go evenly
+  between the declared ones. In an inside corner the beam leans further than
+  its two faces (39.2 degrees between two of 30), and that angle needs a kerf at
+  it or beyond it too. None declared: `kerf_width` at every angle, and the cut
+  is as it was.
+- **Power, for a laser.** `power_percent` is the straight cuts'. A `Bevel`
+  states its own (`power_percent`), and an X or K bevel another feed and power
+  for its bottom face (`bottom_feed_mm_min`, `bottom_power_percent`).
+  `features=(CutFeature(loops, power_percent=, feed_mm_min=),)` gives the
+  straight cuts of chosen loops theirs, as in
+  [`ThermalCut`](#laser-power-per-feature-corner-ramps-and-fly-cutting). The
+  plate is pierced at the power of the pass. Where one firing goes from a bevel
+  to a straight edge at another power, the power changes on the move
+  (`BeamPower`), and the loop between them runs at the slower edge's feed and
+  power. Everything is held to the limits the `LaserHead` declares. The report's
+  `faces` give each pass's `kerf_mm`, `feed_mm_min` and `power_percent`.
+- **The kerf in three dimensions.** The kerf is square to the
   beam. Across the edge it is `kerf / cos(a)` at both faces of the sheet, and
   the beam's axis runs `(kerf / 2 + allowance) / cos(a)` off the finished
   face, on arcs (where it sweeps a cone) as on lines. The allowance is the
@@ -5656,9 +5750,11 @@ simulated edge has its bevel.
 
 **Posting.** The moves are planned with the beam's direction on each
 (`motion["axis"]`). `examples/bevel_head_post.py` lowers them to the head's
-joints and writes them for LinuxCNC with `5axiskins` and for Hypertherm EDGE
-Connect, reads the program back from its words, and compares every block's
-nozzle and tilt with the plan ([Posts](posts.md#bevel-heads)). `Job.post_program`
+joints and writes them for LinuxCNC with `5axiskins`, plasma or laser, and for
+Hypertherm EDGE Connect; `examples/siemens840d_bevel_laser_post.py` writes a
+laser's for a SINUMERIK 840D sl. Each reads the program back from its words and
+compares every block's nozzle and tilt, and a laser's power, with the plan
+([Posts](posts.md#bevel-heads)). `Job.post_program`
 of a job with a shared stock (`Job(stock=DexelStockSpec(...))`, the head in
 `Setup.rotary`) then cuts the sheet with the program as it was read back.
 
@@ -5856,6 +5952,7 @@ mode says what happens to the carriage meanwhile.
 | No axis moves: the T word only applies the new tool's offset, and the holder is swapped where the carriage stands (a quick-change tool post) | `TurnToolChange.carriage_kept()` | old point - old tool's `carriage_to_tip_mm` + new tool's | `"preserve_carriage"`, each `ToolSetting.carriage_to_tip_mm` |
 | The same machine, the tools' offsets only in the control's offset table | `TurnToolChange.carriage_kept(tip_within_mm=(radius, z))` | somewhere within the stated bound of the old point; then the start position, by a rapid the program makes ([below](#the-carriage-kept-within-a-stated-bound)) | `"preserve_carriage"` with `tool_change_tip_within_mm=(radius, z)` |
 | The carriage goes to one fixed machine position | `TurnToolChange.machine_position(radius_mm, z_mm)` | that position + the new tool's `carriage_to_tip_mm` | `"table"`, each `ToolSetting.position_after_mm` its own point (`change.tip_mm(setting)`) |
+| The same, the tools' offsets only in the control's offset table | `TurnToolChange.machine_position(tip_at_mm=(radius, z), tip_within_mm=(radius, z))` | somewhere within the stated bound of `tip_at_mm`; then the start position, by a rapid the program makes ([below](#a-machine-position-within-a-stated-bound)) | `"machine_position"` with `tool_change_tip_at_mm` and `tool_change_tip_within_mm` |
 
 ```python
 change = camlib.turning.TurnToolChange.carriage_kept()
@@ -5898,7 +5995,8 @@ Before a tool change the program puts the old tool away with checked rapids
 to move. A `machine_position` setup starts at the first tool's change point
 (`initial_position_mm=change.tip_mm(first_setting)`, refused otherwise) and
 ends at the last tool's. The path a tool-change macro takes on its own is
-never part of the program and is not checked.
+never part of the program and is not checked, except where the change is stated
+[within a bound](#a-machine-position-within-a-stated-bound).
 
 #### The carriage kept within a stated bound
 
@@ -5980,12 +6078,97 @@ read back, and the refusal names the setup's start position, where the
 program writes it and the output resolution: give a start the output writes
 exactly (on the grid of its decimals), or one further from the work.
 
-The program's first tool is the one mounted when the program starts, with
-its point at the start position: there is no tool before it and nothing to
-regroup. Tools may still declare `carriage_to_tip_mm` (they are not read);
+Tools may still declare `carriage_to_tip_mm` (they are not read);
 two declared offsets further apart than the bound are refused, since the
 bound is then false. Without `tip_within_mm`, `carriage_kept()` is the
 exact form above and nothing about it changes.
+
+#### A machine position within a stated bound
+
+Many lathes' controls take the carriage to a place of their own at every tool
+change, before they change the tool: a macro's `G28` or `G30`, LinuxCNC's
+`TOOL_CHANGE_AT_G30`, a Haas with its Safe Tool Change Location set.
+`machine_position(radius_mm, z_mm)` places every tool there by its measured
+`carriage_to_tip_mm`. Where the offsets are only in the control, state where the
+tips are instead:
+
+```python
+change = camlib.turning.TurnToolChange.machine_position(
+    tip_at_mm=(110, 130), tip_within_mm=(30, 40))
+lathe = camlib.Setup(
+    "lathe", stock=stock, operations=operations, initial_position_mm=(60, 0, 80),
+    tools=(camlib.TurnToolSetting(turning_tool, 1, 1), camlib.TurnToolSetting(blade, 2, 2)),
+    tool_change=change, turning=turning)
+machine = centroid_lathe_post.define_machine(
+    "Lathe", tools, tool_change_position_mode="machine_position",
+    tool_change_tip_at_mm=(110, 130), tool_change_tip_within_mm=(30, 40), **declared)
+```
+
+`tip_at_mm` is where one tool's controlled point is with the carriage there, in the
+setup's coordinates (X as a radius): what the control shows right after a change,
+with that tool's offset in force. It is a tool's own point, not the carriage
+reference of the exact form. `tip_within_mm` is how far any other tool's can be from
+it. Neither is assumed. Where a change moves only one axis there, the other is
+wherever the program parked it: state a box that holds that too.
+
+At a `T` word three things happen, and each is checked over the whole box, like a
+rapid (against the stock as it then is, the part, the chuck face and a grip's
+jaws):
+
+1. The control takes the old tool from the start position, where the program put
+   it away, to its place. Each axis runs one way, in whatever order and at its own
+   rate (a premise about the control), so its point stays in the rectangle that holds
+   the start position and the box.
+2. The new tool's point is somewhere in the box, and nothing more is known.
+3. The program's next block is the rapid of X and Z to the start position. The new
+   tool stays in that same rectangle.
+
+The old tool and the new one are each swept over the rectangle whole. The place is
+the control's, not where the last tool stopped, so the program's first tool comes
+from it as well: on the first run and every other, whether or not the program has a
+second tool. Before a new bar the last run's last tool is checked on its way there
+too.
+
+Read back, the block after every `T` word must be that rapid and nothing else, and
+the replay asks both ways again. The place itself is within the machine's own travel;
+`tip_travel_mm` is held to where the program goes. Setup and machine state the same
+place and bound, or posting is refused.
+
+A place that is not clear is refused before any program is written, naming the tool
+that would meet something. Start further from the work, change tools further from
+it, or state a smaller bound if every tool is within it.
+
+#### The first tool on the next part
+
+The program's first tool starts with its point at the start position. Its `T`
+word is followed by the rapid of X and Z there too, on every lathe and in every
+mode ([Before the tool first comes down](posts.md#before-the-tool-first-comes-down)):
+run again for the next part, the change finds the carriage where the last run
+left it, with the last tool's point at the start position.
+
+Where the change moves no axis (`carriage_kept`, in either form) the first tool's
+point is then off the start position by the difference of the two tools' offsets.
+It is checked there like every later tool's, insert and holder, but against the
+stock as the setup declares it, which is the new bar, and before anything else is
+planned:
+
+- with `carriage_kept()`, from the one point the two `carriage_to_tip_mm` give, over
+  the rectangle to the start position (`G0` runs each axis at its own rate);
+- with `tip_within_mm`, over the whole box about the start position.
+
+A setup whose first tool is not clear there is refused, naming both tools and the
+start position. The replay of the posted program asks it again, from the start
+position as the program writes it.
+
+With a declared machine (`Machine.crash_model`) the turret, its other tools, the
+tailstock and the rest are followed over the same way ([the second
+run](machine.md#the-second-run)). Live tools have the same rule
+([Mill-turn](mill-turn.md#where-a-change-finds-the-new-tool)).
+
+Nothing is asked where nothing differs: a program that ends with the tool it began
+with, a tool change that brings every tool to the start position (`tip_kept`) or the
+carriage to its own (`machine_position` by each tool's offset). The very first run begins wherever the
+machine stands: bring it clear of the work first.
 
 The seat's angles are the holder catalogue's, with its signs: a negative
 P-clamp holder is `TurningSeat(-6, -6)`. Negative rake tilts the face up away
@@ -7164,7 +7347,8 @@ the insert against the part with the setup's `tolerance_mm`: keep the chord
 tolerance below it, or the lowered program is refused as cutting into the
 part. The [Centroid CNC12 lathe post](centroid-lathe-post.md)
 is a complete controller example (diameter X, T0101, G96/G50, G99, G32), as
-is the [FANUC lathe post](fanuc-lathe-post.md) (G-code system A).
+are the [FANUC lathe post](fanuc-lathe-post.md) (G-code system A) and the
+[Haas lathe post](haas-lathe-post.md) (Next Generation Control).
 
 From CAD: `camlib.cadquery.turning_section(solid)` returns the `profile` and
 `bore` of a solid turned about its Z axis (front face toward +Z), lines and

@@ -175,12 +175,15 @@ class FourFaces(unittest.TestCase):
             done = self.job().post_program(machine=machine, path=path, executable=engine())
             lines = path.read_text(encoding='ascii').splitlines()
         cut = ['G0 X-5 Y0 Z15', 'G1 X45 Y0 Z15 F600', 'G0 X45 Y0 Z30']
-        want = ['M64 P0', *cut]
+        # The tool comes down for the first time right below the start: X and Y are named first, at its height, since the
+        # model's travel (200 each way) and offset (no error) let them be. The block moves nothing, and is no move below.
+        want = ['M64 P0', 'G0 X-5 Y0', *cut]
         for angle in (90, 180, 270):
             # Up and over, the brake off for the turn alone; then level over
-            # the next face at the tip's Z80, and down.
+            # the next face at the tip's Z80, where G53 put it: no Z word. And
+            # down.
             want += ['G53 G0 Z150', 'G53 G0 X20 Y0', 'M65 P0', f'G0 A{angle}', 'M64 P0']
-            want += ['G0 X-5 Y0 Z80', 'G0 X-5 Y0 Z30', *cut]
+            want += ['G0 X-5 Y0', 'G0 X-5 Y0 Z30', *cut]
         self.assertEqual(picked(lines, 'G0|G1|G53|M64|M65'), want)
         # One tool, changed to once; the spindle stops before each turn.
         self.assertEqual(lines.count('M6'), 1)
@@ -197,6 +200,41 @@ class FourFaces(unittest.TestCase):
         self.assertEqual((done.motions, done.machine['decoded_motions']), (4 * 3 + 3 * 5, 27))
         self.assertEqual(done.machine['tool_changes'], 1)
         self.assertEqual(done.material['status'], 'clear')
+
+    def test_a_table_it_does_not_turn_back_is_a_premise(self):
+        # Told that the table starts at A0, the program writes no word for it before the first slot, and leaves it at
+        # A270: the next bar's first face would be cut there. The operator puts it back, and nothing is refused.
+        machine = replace(on_linuxcnc(), crash_model=bodies(post_beside(32)))
+        done = self.job().post_program(machine=machine, executable=engine())
+        self.assertEqual((done.findings, done.machine['status']), ((), 'clear'))
+        (said,) = [p for p in done.premises if 'does not turn' in p]
+        self.assertIn('does not turn A before its first cut, and ends at A270', said)
+        self.assertIn('must stand at A0 as it starts', said)
+
+    def test_the_table_turns_with_the_spindle_at_the_end_of_its_travel(self):
+        # The index position is the top of Z, and the work offset is known to
+        # 0.02: G53 goes there all the same, and no word brings Z back to it.
+        model = bodies(post_beside(32))
+        top = replace(model.axes[2], max_mm=150)
+        model = replace(
+            model, axes=(*model.axes[:2], top), work_error_min_mm=(-0.02,) * 3, work_error_max_mm=(0.02,) * 3
+        )
+        done = self.job().post_program(machine=replace(on_linuxcnc(), crash_model=model), executable=engine())
+        self.assertEqual((done.findings, done.machine['status']), ((), 'clear'))
+        # A post that names it is refused.
+        turned = []
+
+        def after_turn(line):
+            # (The first G0 X-5 Y0 names the axes before the tool comes down.)
+            turned.extend([line] if line.startswith('G0 A') else [])
+            return 'G0 X-5 Y0 Z80' if turned and line == 'G0 X-5 Y0' else line
+
+        machine = replace(on_linuxcnc(), crash_model=model)
+        with self.assertRaises(ExportRefused) as refused:
+            self.job().post_program(machine=machine, executable=engine(), post=changed(RotaryGCodePost, after_turn))
+        found = [f for g in refused.exception.findings for f in g['findings']]
+        self.assertEqual({(f['kind'], f['status']) for f in found}, {('machine_travel', 'uncertain')})
+        self.assertEqual({f['bodies'][0] for f in found}, {'axis_z'})
 
     def test_the_program_for_a_haas(self):
         done = self.job(('M10', 'M11')).post_program(
@@ -482,7 +520,7 @@ class OneSetupAlone(unittest.TestCase):
                 picked(lines, 'G0|G1|G53|M6|M64|M65'),
                 [
                     *('G53 G0 Z150', 'G53 G0 X20 Y0', 'M65 P0', 'G0 A90', 'M64 P0', 'M6'),
-                    *('G0 X-5 Y0 Z80', 'G0 X-5 Y0 Z30', 'G0 X-5 Y0 Z15', 'G1 X45 Y0 Z15 F600', 'G0 X45 Y0 Z30'),
+                    *('G0 X-5 Y0', 'G0 X-5 Y0 Z30', 'G0 X-5 Y0 Z15', 'G1 X45 Y0 Z15 F600', 'G0 X45 Y0 Z30'),
                 ],
             )
             self.assertEqual(run.status()['available'], 5)
@@ -504,6 +542,20 @@ class OneSetupAlone(unittest.TestCase):
             report = run.check_machine()
         self.assertNotEqual(report['status'], 'clear')
         self.assertEqual({frozenset(f['bodies']) for f in report['findings']}, {frozenset(('jaw', '@tool'))})
+
+    def test_run_again_it_is_followed_from_where_it_ends(self):
+        # The program ends with the tip at X45 Y0 Z30, the spindle at Z100 and the table at A90. Run again it goes up to
+        # Z150 there, over to X20 and turns nothing. The first run came from X0 Y50, and never went up at X45.
+        beam = body('beam', 'fixed', (40, -5, 160), (50, 5, 170))
+        with self.posted(beam) as run:
+            report = run.check_machine()
+            # It turns the table to A90 itself, wherever that stands.
+            self.assertFalse(any('does not turn' in p for p in run.premises))
+        self.assertEqual(report['status'], 'violation', report)
+        self.assertTrue(report['complete'])
+        found = {(f['kind'], f['route'], *sorted(f['bodies'])) for f in report['findings']}
+        self.assertEqual(found, {('second_run', 'second_run', 'beam', 'head')})
+        self.assertIn('the run before ends with mill6 at machine X45 Y0 Z100', report['findings'][0]['detail'])
 
 
 class Times(unittest.TestCase):
@@ -684,6 +736,35 @@ class ToolChanges(unittest.TestCase):
         (block,) = [x for x in lines[lines.index('G43 H1') + 1 :] if x[:2] in ('G0', 'G1')]
         self.assertRegex(block, r'^G0 X10 Y-?[0-9.]+ A-?180$')
 
+    def test_z_goes_to_the_work_where_a_turn_after_the_change_left_the_table(self):
+        # The table turns 22.5 degrees on the way over, and the first cut turns on as it comes down. Z is still where M6 left
+        # it, machine 200, and goes to that place by its word first: Z130, whatever angle the change found the table at.
+        machine = on_linuxcnc(tool_change_position_mode='z_home', tool_change_home_z_mm=200)
+        (joint,) = machine.kinematics.joints
+        middle = [a - b for a, b in zip(joint.point_mm, machine.kinematics.part_to_machine.origin_mm)]
+        n = 90  # one run of moves with the cut after them
+
+        def at(x, r, k):
+            return (x, middle[1] - r * math.sin(math.pi * k / 720), middle[2] + r * math.cos(math.pi * k / 720))
+
+        def turned(k):
+            start = (0.0, -math.sin(math.pi * k / 720), math.cos(math.pi * k / 720))
+            return AxisTurn(start, (1.0, 0.0, 0.0), math.pi / 720)
+
+        r = 130 - middle[2]
+        over = [Line(at(10 * k / n, r, k), at(10 * (k + 1) / n, r, k + 1)) for k in range(n)]
+        moves = [Motion(k + 1, 'round', 'mill6', line, None, 'rapid', turned(k)) for k, line in enumerate(over)]
+        down = Line(over[-1].end, at(10, r - 100, n + 1))
+        moves.append(Motion(n + 1, 'round', 'mill6', down, 600, 'plunge', turned(n)))
+        begin = (WorkOffset(1), ToolChange('mill6', 1, 1, (0, middle[1], 130)), Spindle(5000))
+        made = Program('part', 'r1', (MILL,), over[0].start, (*begin, *moves), frame=WorkFrame())
+        lines = post_setups([(made, machine.rotary_setup)], machine).text.splitlines()
+        first, second, *cut = [x for x in lines[lines.index('G43 H1') + 1 :] if x[:2] in ('G0', 'G1')]
+        self.assertRegex(first, r'^G0 X10 Y-?[0-9.]+ A-?22.5$')
+        self.assertRegex(second, r'^G1 Z130 F[0-9.]+$')
+        self.assertTrue(cut)
+        self.assertRegex(cut[-1], r' Z30 A-?22.75 F')
+
 
 class Records(unittest.TestCase):
     """How a program is cut for its replays."""
@@ -715,6 +796,44 @@ class Records(unittest.TestCase):
         self.assertEqual({m.operation for m in moves}, {'rough', 'line'})
         for m in moves:
             self.assertEqual(m.operation, 'rough' if m.curve.end[0] < 10 + 1e-6 else 'line')
+
+    def test_a_tilt_that_would_run_out_later_goes_the_other_way_from_the_start(self):
+        # The tool leans over the part's +Y, a tenth of a degree a move, to 40. The cradle gets there by A-40, past its
+        # end at -30, or by A40 with the table half way round. Through the first 299 moves the way by A- has the room, and
+        # the table needn't turn for it: chosen by fewer moves than all of them it runs out.
+        lean = [math.radians(k / 10) for k in range(401)]
+        at = [0.0]
+        for k in range(400):
+            at.append(at[-1] + (0.1, 0.12)[k % 2])
+        moves = [
+            Motion(
+                k + 1,
+                'lean',
+                't1',
+                Line((at[k], 0.0, 0.0), (at[k + 1], 0.0, 0.0)),
+                600,
+                'cut',
+                AxisTurn((0.0, math.sin(lean[k]), math.cos(lean[k])), (-1.0, 0.0, 0.0), lean[k + 1] - lean[k]),
+            )
+            for k in range(400)
+        ]
+        done = post_setups(
+            [(program('lean', WorkFrame(), moves, start=(0, 0, 0)), RotarySetup(start_rotary_deg=(0, 0)))],
+            lathe_or_mill(trunnion(), words()),
+        )
+        motions = [e for e in done.setups[0]['events'] if isinstance(e, Motion) and isinstance(e.axis, AxisJoints)]
+        angles = [[math.degrees(v) for v in e.axis.to_rad] for e in motions]
+        self.assertGreater(min(a for a, _ in angles), -0.01)
+        self.assertAlmostEqual(angles[-1][0], 40, delta=0.01)
+        self.assertAlmostEqual(abs(math.remainder(angles[-1][1], 360)), 180, delta=0.01)
+        # The table goes half way round once, before anything is cut: the tip stands still, and no later block turns it back.
+        turn, cuts = angles[:-400], angles[-400:]
+        self.assertEqual(done.report['repositions'], len(turn))
+        self.assertLess(max(abs(a) for a, _ in turn), 0.01)
+        steps = [c - before for (_, before), (_, c) in zip([(0, 0), *turn], turn)]
+        self.assertTrue(all(step < 0 for step in steps) or all(step > 0 for step in steps))
+        self.assertLess(max(math.dist(e.curve.end, (0, 0, 0)) for e in motions[: len(turn)]), 0.002)
+        self.assertLess(max(abs(abs(c) - 180) for _, c in cuts), 0.01)
 
     def test_a_tool_back_at_another_place_starts_a_stretch(self):
         from camlib.jobs import _cut_records, _stretches
@@ -764,6 +883,75 @@ class Records(unittest.TestCase):
         self.assertEqual([m['linear_mm'] for m in moves], [[None, None, 200], [0, 0, 200], [0, 0, 200]])
         self.assertEqual([m['rotary_rad'] for m in moves], [[None, None], [None, None], [math.pi / 2, 0]])
         self.assertEqual([m['independent'] for m in moves], [False] * 3)
+
+
+class LeaningFromTheTop(unittest.TestCase):
+    """A bevel along the bar's top edge at X40, cut with the head at B 45 from the top of the machine's travel. The head
+    turns about +Y 150 over the spindle's gauge point, so the tip of the 70 long tool is 220 from it: with the linear
+    axes at (300, 0, 100) it is at X 144.4, Z 94.4."""
+
+    def job(self, top):
+        s = math.sqrt(0.5)
+        reach = 220 * s
+        joint = camlib.RotaryJoint('B', 'head', (0, 1, 0), (0, 0, 150), 3600, travel_deg=(-110, 110))
+        head = camlib.RotaryMachine(camlib.Kinematics((joint,)), (0, -100, -100), (400, 100, top))
+        frame = WorkFrame((37, 0, 17), (s, 0, -s), (0, 1, 0), (s, 0, s))
+        x, z = 300 - reach - 37, 100 + 150 - reach - 17
+        start = (s * (x - z), 0, s * (x + z))
+        edge = camlib.PlanarRegion(
+            'edge', (camlib.Component(camlib.Boundary.polygon(((-9, -26), (9, -26), (9, 26), (-9, 26)))),)
+        )
+        flat = camlib.Pocket(
+            'flat',
+            MILL,
+            region=edge,
+            top_z_mm=3 * math.sqrt(2),
+            floor_z_mm=0,
+            stepdown_mm=2.5,
+            stepover_mm=2.5,
+            clearance_z_mm=10,
+            feed_mm_min=600,
+            plunge_mm_min=200,
+            spindle_rpm=8000,
+            coolant='off',
+            tool_number=1,
+            length_register=1,
+        )
+        setup = camlib.Setup(
+            'edge', None, (MILL,), (flat,), initial_position_mm=start, frame=frame, verification=CHECKS, rotary=head
+        )
+        return camlib.Job('bar', '1', (setup,), stock=job().stock), s
+
+    def moves(self, top):
+        planned, s = self.job(top)
+        ((run, _),) = planned.programs(executable=engine())
+        moves = [e for e in run.events if isinstance(e, Motion)]
+
+        def height(p):
+            # The tip's height on the machine: the setup's X runs down.
+            return 17 + s * (p[2] - p[0])
+
+        return moves, height
+
+    def test_over_at_the_machine_s_height_and_down_along_the_tool(self):
+        moves, height = self.moves(100)
+        over, down = moves[:2]
+        self.assertAlmostEqual(height(over.curve.start), height(over.curve.end), places=9)
+        self.assertEqual(over.kind, 'rapid')
+        self.assertEqual(down.curve.start, over.curve.end)
+        self.assertEqual(down.curve.start[:2], down.curve.end[:2])
+        self.assertAlmostEqual(down.curve.end[2], 10)
+        self.assertEqual([m.id for m in moves], list(range(moves[0].id, moves[0].id + len(moves))))
+
+    def test_with_room_above_the_way_is_level_in_the_setup(self):
+        moves, height = self.moves(200)
+        over = moves[0]
+        self.assertAlmostEqual(over.curve.start[2], over.curve.end[2], places=9)
+        self.assertGreater(height(over.curve.end), height(over.curve.start) + 1)
+        # The same cuts either way.
+        low, _ = self.moves(100)
+        cuts = [[m.curve for m in way if m.kind == 'cut'] for way in (moves, low)]
+        self.assertEqual(*cuts)
 
 
 if __name__ == '__main__':

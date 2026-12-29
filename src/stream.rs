@@ -706,7 +706,7 @@ impl StreamManifest {
                     && self
                         .tools
                         .iter()
-                        .any(|t| matches!(t.cutter.shape, crate::tool::CutterShape::Beam))
+                        .any(|t| matches!(t.cutter.shape, crate::tool::CutterShape::Beam { .. }))
                     && !self
                         .operations
                         .iter()
@@ -815,7 +815,7 @@ impl StreamManifest {
             && !self
                 .tools
                 .iter()
-                .any(|t| matches!(t.cutter.shape, crate::tool::CutterShape::Beam));
+                .any(|t| matches!(t.cutter.shape, crate::tool::CutterShape::Beam { .. }));
         if self.tool_change_retract_gauge_z().is_some() && !milling_operations {
             return Err("a retract before a tool change in place (retract_gauge_z_mm) is planned between the operations of a milling operation run; a run that is given its moves makes its own".into());
         }
@@ -1846,6 +1846,12 @@ impl StreamProducer {
         }
         Ok(self.state.position)
     }
+    /// The program's first tool stands where its own words put it: an X or Y
+    /// they do not say exactly is half a step of the output off the declared
+    /// pose (`GCodeDecoder.stand_where_named`), which the caller has checked.
+    pub(crate) fn stand_at(&mut self, tip: Vec3) {
+        self.state.position = tip;
+    }
     fn gauge_length(&self, tool: &str) -> Result<f64, String> {
         self.state
             .manifest
@@ -2142,6 +2148,67 @@ impl StreamProducer {
             Some(over) => crate::lift::in_along_tool(motion, cell, over, clear),
             None => crate::lift::out_along_tool(motion, cell, clear),
         }
+    }
+    /// The refusal of a move the machine's linear axes do not reach.
+    pub(crate) fn within_travel(&self, motion: &Motion) -> Result<(), String> {
+        let manifest = &self.state.manifest;
+        let tool = self.tools.get(&motion.tool).ok_or("stream tool missing")?;
+        manifest.indexed.as_ref().map_or(Ok(()), |s| {
+            s.check_travel(tool.definition(), motion, manifest.sweep.tolerance_mm)
+        })
+    }
+    /// The way over the work with a leaning head, where the one planned as
+    /// `motion` leaves the machine's travel. A traverse level in the setup
+    /// climbs on the machine, and from the top of its travel there is nowhere
+    /// to climb. The tool goes over at the machine's own height instead, as
+    /// from any index position, to where its own line over the planned end
+    /// passes that height. None where the plan's own way does: a move to
+    /// another place that leaves the travel is refused as it is made.
+    pub(crate) fn over_the_work(&self, motion: &Motion) -> Result<Option<Motion>, String> {
+        let Some(setup) = self.state.manifest.indexed.as_ref() else {
+            return Ok(None);
+        };
+        if motion.kind != MoveKind::Rapid
+            || !motion.axis.is_fixed()
+            || !setup.leans()
+            || self.within_travel(motion).is_ok()
+        {
+            return Ok(None);
+        }
+        let tool = self.tools.get(&motion.tool).ok_or("stream tool missing")?;
+        let Curve::Line { start, end } = motion.curve else {
+            return Ok(None);
+        };
+        let Some(at) = setup.corner_within(tool.definition(), start, end)? else {
+            return Ok(None);
+        };
+        let over = Motion {
+            curve: Curve::Line { start, end: at },
+            ..motion.clone()
+        };
+        Ok(self.within_travel(&over).is_ok().then_some(over))
+    }
+    /// Whether a tool change takes the spindle to a place of its own, in a
+    /// setup of a job on one stock. An operation's `clearance_z_mm` is above
+    /// everything between its cuts; what the machine has standing beside them,
+    /// a rotary table's platter, may be higher.
+    pub(crate) fn changed_beside_the_work(&self) -> bool {
+        let manifest = &self.state.manifest;
+        manifest.indexed.is_some()
+            && matches!(&manifest.tool_change, Some(ToolChangePose::Gauge(g)) if g.xy_mm.is_some())
+    }
+    /// The way from there over the work, to `to`: at the height the tool was
+    /// left at, before it comes down. None where it leaves the machine's
+    /// travel, and where the tool is over `to` already.
+    pub(crate) fn over_from_the_changer(
+        &self,
+        operation: &str,
+        tool: &str,
+        to: [f64; 2],
+    ) -> Result<Option<Motion>, String> {
+        let end = [to[0], to[1], self.state.position[2]];
+        let over = self.planned_rapid(operation, tool, end)?;
+        Ok(over.filter(|motion| self.within_travel(motion).is_ok()))
     }
     /// The moves that turn the machine to the job's next setup, each proven
     /// clear (`IndexedSetup::index_steps`), with consecutive ids; none when

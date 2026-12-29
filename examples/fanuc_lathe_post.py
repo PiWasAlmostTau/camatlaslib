@@ -16,6 +16,7 @@ Program shape:
     G21, G18, G98, G97, G40, G80   one code per block
     G54
     T0101                          tool 01 with offset 01
+    G0 X.. Z..                     to the start position
     G50 S3000 / G96 S200 M3        constant surface speed with its limit
     (or M3 S<rpm>)
     G99 F0.25                      feed per revolution
@@ -51,8 +52,16 @@ Premises (declared, not checked on the machine):
   moves by the difference of the two tools' ToolSetting.carriage_to_tip_mm;
   or, when the offsets are only in the control's offset table, one bound
   for the tool post, tool_change_tip_within_mm: the T word is then followed
-  by one rapid of X and Z to the start position).
-  The T word written is the same.
+  by one rapid of X and Z to the start position), or "machine_position" (the
+  builder's tool-change program sends the carriage to a place of its own
+  first: where a tool's tip is there, tool_change_tip_at_mm, and how far any
+  other tool's can be from it, tool_change_tip_within_mm; the same rapid
+  follows). The T word written is the same.
+- After the program's first T word the same rapid of X and Z goes to the
+  start position, whichever way the change is declared: run again for the
+  next part, T0101 finds the turret with the last tool's tip at the start,
+  and the first tool's is off it by the difference of the two offsets
+  (docs/fanuc-lathe-post.md, Tool change).
 No controller connection; verify on the machine before cutting.
 """
 
@@ -125,13 +134,14 @@ class FanucLatheMachine(Machine):
         if self.dialect != _dialect() or self.planes != ("xz",):
             raise ValueError("dialect differs from the FANUC lathe subset (system A, XZ arcs, diameter X)")
         if (
-            self.tool_change_position_mode not in ("table", "preserve_carriage")
+            self.tool_change_position_mode not in ("table", "preserve_carriage", "machine_position")
             or self.traverse_feed_mm_min is not None
         ):
             raise ValueError(
                 'declare each tool\'s position after its change (tool_change_position_mode="table"), or that '
                 'the change moves no axis ("preserve_carriage", with each ToolSetting.carriage_to_tip_mm or '
-                "the tool post's tool_change_tip_within_mm); "
+                "the tool post's tool_change_tip_within_mm), or goes to a place of the control's own "
+                '("machine_position", with tool_change_tip_at_mm and tool_change_tip_within_mm); '
                 "rapids are G0"
             )
         if type(self.program_number) is not int or not 1 <= self.program_number <= 9999:
@@ -157,7 +167,9 @@ def define_machine(name, tools, *, program_number=1001, **settings):
     = oo), position_after_mm where the program parks the tool for its change;
     with tool_change_position_mode="preserve_carriage" (the change moves no
     axis) each tool's carriage_to_tip_mm instead, or
-    tool_change_tip_within_mm=(x radius, z) for the tool post. The thread
+    tool_change_tip_within_mm=(x radius, z) for the tool post; with
+    "machine_position" (the change goes to a place of its own first)
+    tool_change_tip_at_mm=(x radius, z) and that bound. The thread
     lead's decimals are IS-B's for 3 decimal millimetre or 4 decimal inch
     output (4 and 6), unless thread_lead_decimals says otherwise."""
     lead = _IS_B_LEAD_DECIMALS.get((settings.get("output_units"), settings.get("decimals")))
@@ -269,10 +281,10 @@ class FanucLatheDecoder(NativeGCodeDecoder):
         if bare:
             raise ValueError(f"dimensional word without a decimal point: {bare[0]}")
         words = text.split(" ")
-        # (The regroup rapid after a T word under tool_change_tip_within_mm
-        # is the one rapid that moves both axes: the tool was checked over
-        # the whole box that holds every path it can take. The generic
-        # decoder reads it and refuses anything else in its place.)
+        # (The rapid to the start after the first T word, and after every one
+        # under tool_change_tip_within_mm, is the one rapid that moves both
+        # axes: it stays where tools are changed. The generic decoder reads
+        # it and refuses anything else in its place.)
         if words[0] == d.code("rapid") and not self.regroup_pending:
             x = next((float(w[1:]) for w in words if w.startswith("X")), None)
             z = next((float(w[1:]) for w in words if w.startswith("Z")), None)

@@ -172,8 +172,25 @@ can say clear, violation or uncertain honestly.
   where no other surface lies between the grid's bottom plane and that height
   and facets on that plane close the column from below. Undercuts and voids
   become possible material. `Stock::finished_mesh` returns the closed mesh of
-  each cell's upper bound, without T-junctions, which reads back on the same
-  grid as the same bounds; it is approximate (`HEIGHT_FIELD_APPROXIMATION`).
+  each cell's upper bound, without T-junctions, and beside it the closed mesh of
+  each cell's lower bound (`StockMesh::with_certain`): together they read back
+  on the same grid as the same bounds. One mesh alone can't: the upper bounds'
+  mesh, taken for the stock itself, made material an earlier setup may have cut
+  certain in the next. A later setup's cell takes its upper bound from the first
+  and its lower bound from the second. A cut face is known to the sweep's guard
+  on each side, so on a stock standing on one the certain solid starts a hair
+  over the possible one's bottom; `within_mm` says how much, and a certain column
+  starting within it counts as starting on the bottom plane. That holds for a gap
+  no wider than the coarsest sweep's two guards (0.2 mm): a wider one may be air,
+  and a height field could never show it again, so a looser `within_mm` claims
+  nothing over a gap. Only that plane is read so, never a height; and the certain
+  solid a run gives back starts that much over the bottom, so turning the stock
+  again never claims the hair as a height. The mesh is approximate
+  (`HEIGHT_FIELD_APPROXIMATION`). Cells of one height beside each other in a row
+  are one face of at most 64 cells, so flat stock is a small mesh. A finely
+  finished side is some 250 bytes a cell for each solid; a manifest carries both
+  packed (base64 of their little-endian bytes, some 0.7 kB a cell together), and
+  making or packing one is checked against the memory there is.
   Beside the cells, a natively committed flat cut leaves a record of the
   column it emptied (path, cutter radius, floor). Whole cells cannot show
   that a tool body as wide as the cutter fits where the cutter has been, so
@@ -577,6 +594,24 @@ none (its columns reach its box's faces).
   tolerance into the part); posted output against
   the plan (decoded); finishing chords between samples (certified, not just
   sampled endpoints).
+- **Outline offsets** (cutter centres, kerf paths, grown shadows, clearances) are
+  built by a library and measured by camlib before anyone gets one
+  (`src/planar/offset/check.rs`): all of the outline is at the offset from the region
+  it was made from, within the tolerance, and nothing is missing that lies more than 5
+  tolerances inside it. The library is off on some outlines of many short facets, by
+  millimetres where it closes a gap with a straight line: such an offset is made again,
+  with a finer joining distance and then from chords, and measured the same
+  (`PreparedRegion::offset_again`; the construction's `diagnostics` say so). Only where
+  neither passes is it refused.
+- **Paths beside an open run** (`Trace` with a `side_offset`) are measured and made again
+  the same way (`src/planar/chain.rs`, `src/planar/offset/check/run.rs`): all of the path
+  is at the offset on the asked side, and wherever the run can be followed at that
+  distance the path does.
+- **Unions, differences and intersections that keep their arcs** come from the same
+  library and are measured too (`src/planar/offset/check/combined.rs`): the outline of
+  the result lies on the operands' within the tolerance, and every point more than two
+  tolerances from both is in the result exactly where it should be. One that is not is
+  made again (`PreparedRegion::boolean_again`).
 - **Not proven:** posts have not been run on real machines (issue #20); camlib
   cannot know the real work offsets, tool lengths or clamps. A probing cycle
   (`src/probe.rs`) records what it stores on the controller (a work offset, a
@@ -601,6 +636,13 @@ none (its columns reach its box's faces).
   against actual decoded output and native stock replay. Export requires it,
   or explicit `unchecked_machine` acceptance. See [machine coverage](machine.md)
   for the exact physical-input contract and unsupported paths.
+- A clear program is not yet clear for the next part: it is run again with the
+  axes where it ended and a new blank on the table. `src/second_run.rs` reads
+  the opening blocks out of the checked records and works out where they lead
+  from there; `machine::Session::run_again` follows them on a declared machine,
+  `second_run::Unmodelled` without one. Both take the axes a block moves from
+  its words, not from the plan: an axis whose word the post left out stays where
+  the last run ended.
 
 - Some arcs cannot be written with equal start and end radii at 3 decimals; see
   `docs/posts.md` and issue #58.
@@ -691,7 +733,7 @@ none (its columns reach its box's faces).
 | Wear compensation | Controller cutter compensation (G41/G42) carrying only the wear; camlib still plans the exact tool-centre path |
 | Turret pose | A lathe's start position; the first tool's controlled point starts there, and with the tip kept (the default lathe tool change) every tool's |
 | Feed out (lathe finishing) | How `TurnFinish` leaves the work: a feed along X from the end of its path, one clearance, or, where stock still stands beside the nose there (the wall roughing leaves at `z_to_mm` or the chuck clearance under a bar well over the finished diameter), on to the safe radius above the whole stock; the rapid comes after. `Planner::beside_stock` decides it by asking the move kernel's own rapid test of that pose, so the exit changes exactly where a rapid would have been refused |
-| Lathe tool change | Where a lathe's tool change leaves the new tool's controlled point (`turning::ops::TurnToolChange`, `Setup(tool_change=TurnToolChange...)`): the tip kept at the start position, the carriage kept (the point moves by the difference of the two tools' declared `carriage_to_tip_mm`), the carriage kept within a stated bound (`CarriageKeptWithin`: no offsets; the new tool is checked over the whole box `old point ± bound` and its rapid to the start position, `regroup_region`, by the planner and again by the replay of the posted program, whose decoder requires that rapid after the `T` word), or the carriage at a stated machine position (that position plus the tool's offset). `TurnToolChange::tip_after` is the one expression the planner, the stream receiver and the replay use; the posted program's decoder places it from the machine's own declaration (`tool_change_position_mode`) |
+| Lathe tool change | Where a lathe's tool change leaves the new tool's controlled point (`turning::ops::TurnToolChange`, `Setup(tool_change=TurnToolChange...)`): the tip kept at the start position, the carriage kept (the point moves by the difference of the two tools' declared `carriage_to_tip_mm`), the carriage kept within a stated bound (`CarriageKeptWithin`: no offsets; the new tool is checked over the whole box `old point ± bound` and its rapid to the start position, `regroup_region`, by the planner and again by the replay of the posted program, whose decoder requires that rapid after the `T` word), the carriage at a stated machine position (that position plus the tool's offset), or at one known within a stated bound (`MachinePositionWithin`: no offsets; both the old tool on its way to the box about `tip_at_mm` and the new one from it to the start position are checked as one region each, `Planner::carried_off` and `regroup`, on every run's first tool too). `TurnToolChange::tip_after` is the one expression the planner, the stream receiver and the replay use; the posted program's decoder places it from the machine's own declaration (`tool_change_position_mode`) |
 | Tool change in place | A mill's tool change that moves no axis (`tool_change_position_mode="preserve_spindle"`, `ToolChangeInPlace`): the spindle gauge line stays, so the tip moves along Z by the old gauge length minus the new one. A stated `retract_gauge_z_mm` is a planned rapid of the old tool before the change, not part of the change |
 | End position | Where a milling setup states its program ends (`EndPosition`): a Z rapid to a spindle gauge height, then an XY rapid, planned after the last operation. A lathe run ends at its turret pose |
 | Export gate | Refusing to write a program while unaccepted check results remain |

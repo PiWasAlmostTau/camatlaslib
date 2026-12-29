@@ -472,11 +472,18 @@ def _cut_records(lines, checked, changes):
     return out
 
 
+def _first_avoid(config):
+    """The avoid areas of a setup's first operation, which a second run's way to its start keeps out of."""
+    first = next(iter(config.get('operations') or ()), {})
+    return list((first.get('limits') or {}).get('avoid') or ())
+
+
 class _MachineReplay:
     """The program as read back against the machine's bodies (``Machine.crash_model``), setup after setup."""
 
-    def __init__(self, definition):
+    def __init__(self, definition, avoid=()):
         self._definition = definition
+        self._avoid = avoid
         self._model = definition['machine'].get('crash_model')
         self._session = None
         self._motions = 0
@@ -491,6 +498,8 @@ class _MachineReplay:
             self._session = native.MachineCrashSession(
                 json.dumps(self._model, allow_nan=False), manifest, json.dumps(self._definition, allow_nan=False)
             )
+            if self._avoid:
+                self._session.keep_off(json.dumps(self._avoid, allow_nan=False))
         else:
             self._run(lambda: self._session.next_setup(manifest))
         for k in range(0, max(len(checked), 1), 64):
@@ -778,6 +787,7 @@ class CompiledSetup:
         try:
             options.setdefault('verification', config.get('verification'))
             options.setdefault('sweep', config['sweep'])
+            options.setdefault('avoid', _first_avoid(config))
             if 'initial_stock' in config:
                 options['initial_stock'] = config['initial_stock']
             if 'turning' in config:
@@ -1304,6 +1314,7 @@ class Job:
             material=release["material"],
             machine=release["machine"],
             adjustments=adjustments,
+            premises=release["premises"],
         )
 
     def post(self, setup_id, *, machine, cache=None, stock_before=None, **options):
@@ -1491,6 +1502,7 @@ class Job:
             material=results[-1].part,
             machine=checked,
             adjustments=adjustments,
+            premises=tuple(written.report["premises"]),
         )
 
     @staticmethod
@@ -1498,7 +1510,7 @@ class Job:
         """The program as read back, setup by setup, on the stock it shares and against the machine's bodies: each
         stretch's ``SetupResult`` and the machine check's report."""
         tools = _joined(t for _, config in rows for t in config['tools'])
-        bodies = _MachineReplay(written.chunks[0][0].data['definition'])
+        bodies = _MachineReplay(written.chunks[0][0].data['definition'], _first_avoid(rows[0][1]))
         results = []
         for (setup, config), posted, chunks in zip(rows, written.setups, written.chunks):
             stretches = _stretches(posted)
@@ -1630,8 +1642,9 @@ class PostedProgram:
     """Checked NC program from Job.post_nc: ``text`` (or written to ``path``),
     its line and motion counts, actual decoded-output checks' findings, the
     finding kinds that were accepted to release it, the geometric checks
-    the setup did not configure (not run: no claim either way), and the
-    ``adjustments`` posting made to the plan (canned pecks, #581)."""
+    the setup did not configure (not run: no claim either way), the
+    ``adjustments`` posting made to the plan (canned pecks, #581), and the
+    ``premises`` the program rests on besides the machine's declaration."""
 
     text: str
     lines: int
@@ -1647,6 +1660,9 @@ class PostedProgram:
     # dict (operation, field, requested, planned, reason): canned pecks
     # planned at the peck the Q word holds (Job.post).
     adjustments: tuple = ()
+    # One sentence each: where the machine must stand every time the program
+    # is run, for an axis it does not name before the tool first comes down.
+    premises: tuple = ()
 
 
 @dataclass(frozen=True)

@@ -2,6 +2,7 @@
 moves measured from their own tips and axes and the sheet from its rays, and its programs for two controls, read here
 again by a reader of the test's own."""
 
+from dataclasses import replace
 from functools import lru_cache
 import math
 from pathlib import Path
@@ -11,9 +12,9 @@ import unittest
 
 import camlib
 from camlib import Bevel, BevelCut, BevelOn
-from camlib.motion import AxisJoints, Motion
+from camlib.motion import Arc, AxisJoints, Beam, Motion
 from camlib.planar import Boundary, Component, PlanarRegion
-from camlib.post import ToolSetting
+from camlib.post import RotarySetup, ToolSetting
 from camlib.simulation import (
     OperationUpdate,
     ProtocolError,
@@ -248,7 +249,8 @@ def settings(**change):
 
 
 def words_of(line):
-    return {w: float(v) for w, v in re.findall(r"([A-Z]+)([+-]?[0-9.]+)", line)}
+    code = re.sub(r"\([^)]*\)", " ", line)
+    return {w: float(v) for w, v in re.findall(r"([A-Z]+)([+-]?[0-9.]+)", code)}
 
 
 # LinuxCNC.
@@ -294,6 +296,8 @@ def small_programs(kind="loops"):
     changes = {}
     if kind == "repierced":
         changes = dict(corner_loops=False, repierce_corners=True)
+    if kind == "upright":
+        changes = dict(bevels=upright())
     if kind == "two sides":
         # V along y = 16 and y = 40 alone, on a head that tilts to one side: their beams lean opposite ways.
         b_travel = (-1, 60)
@@ -326,6 +330,76 @@ def read_linuxcnc(text):
             if line.startswith("G1 ") and beam:
                 fed.append((before, dict(at)))
     return fed, story
+
+
+def upright():
+    """Bevels for a sheet no edge of which leans."""
+    return (BevelOn.all(Bevel.v(1, drawn="top", feed_mm_min=1200)), BevelOn.all(None))
+
+
+def upright_path(text, on="M3 S1", off="M5"):
+    """An upright beam's way by the words alone: ``(from, to, centre, sweep)`` of every fed block between the words
+    that fire and stop it, a line with no centre. ``G2`` turns clockwise and ``G3`` the other way about the centre, I and
+    J from where the block starts (LinuxCNC g-code.adoc, G2 G3, center format)."""
+    at, beam, out = dict(X=None, Y=None, Z=None), False, []
+    for line in text.splitlines():
+        code = line.split()[0]
+        if line in (on, off):
+            beam = line == on
+        elif code in ("G0", "G1", "G2", "G3") and "SUPA" not in line:
+            words = words_of(line)
+            to = {k: words.get(k, v) for k, v in at.items()}
+            if beam:
+                assert code != "G0"
+                a, b = (tuple(p[k] for k in "XYZ") for p in (at, to))
+                centre, sweep = None, 0.0
+                if code != "G1":
+                    centre = (a[0] + words.get("I", 0), a[1] + words.get("J", 0))
+                    first, last = (math.atan2(p[1] - centre[1], p[0] - centre[0]) for p in (a, b))
+                    turn = last - first
+                    sweep = turn % math.tau if code == "G3" else -(-turn % math.tau)
+                out.append((a, b, centre, sweep))
+            at = to
+    return out
+
+
+def planned_path(program):
+    """The same of the plan's own moves."""
+    out, beam = [], False
+    for e in program.events:
+        if isinstance(e, Beam):
+            beam = e.power_percent > 0
+        elif isinstance(e, Motion) and beam:
+            c = e.curve
+            arc = isinstance(c, Arc)
+            out.append((c.start, c.end, tuple(c.center[:2]) if arc else None, c.sweep_rad if arc else 0.0))
+    return out
+
+
+def on_way(leg, s):
+    a, b, centre, sweep = leg
+    if centre is None:
+        return tuple(p + s * (q - p) for p, q in zip(a, b))
+    x, y = a[0] - centre[0], a[1] - centre[1]
+    c, d = math.cos(s * sweep), math.sin(s * sweep)
+    return (centre[0] + x * c - y * d, centre[1] + x * d + y * c, a[2] + s * (b[2] - a[2]))
+
+
+def farthest(path, other):
+    """How far a place of one path is from the other one, at most (each leg at 33 places)."""
+
+    def off(leg, p):
+        a, b, centre, sweep = leg
+        if centre is None:
+            way = [q - r for r, q in zip(a, b)]
+            square = sum(v * v for v in way)
+            s = 0 if square == 0 else min(1, max(0, sum((x - r) * v for x, r, v in zip(p, a, way)) / square))
+            return math.dist(p, on_way(leg, s))
+        turn = math.atan2(p[1] - centre[1], p[0] - centre[0]) - math.atan2(a[1] - centre[1], a[0] - centre[0])
+        s = (math.copysign(1, sweep) * turn) % math.tau / abs(sweep)
+        return min(math.dist(p, on_way(leg, v)) for v in ((0, 1, s) if s <= 1 else (0, 1)))
+
+    return max(min(off(leg, on_way(own, k / 32)) for leg in other) for own in path for k in range(33))
 
 
 def nozzle_axis(c, b):
@@ -541,6 +615,36 @@ class LinuxCNCBevel(unittest.TestCase):
                     turned += abs(b["C"] - a["C"])
         self.assertGreater(turned, 90)
 
+    def test_a_sheet_that_leans_nowhere_is_cut_on_its_arcs(self):
+        # Its lead-in ends in a quarter turn of 2 mm: cut off to a line, that is 2 - 2 cos 45 = 0.59 mm from the plan.
+        machine, _, setups = small_programs("upright")
+        ((program, _),) = setups
+        plan = planned_path(program)
+        self.assertTrue(any(centre is not None for _, _, centre, _ in plan))
+        done = heads.post_linuxcnc_bevel(setups, machine)
+        path = upright_path(done.text)
+        self.assertEqual(*(sum(centre is not None for _, _, centre, _ in way) for way in (path, plan)))
+        self.assertLess(max(farthest(path, plan), farthest(plan, path)), 0.01)
+        self.assertNotIn("M428", done.lines)
+        moves = [words_of(line) for line in done.lines if re.match(r"G[0-3] ", line)]
+        self.assertFalse([w for w in moves if w.get("B") or w.get("C")])
+        cut = []
+
+        def straightened(line):
+            if cut or not line.startswith(("G2 ", "G3 ")):
+                return line
+            cut.append(line)
+            return re.sub(r" [IJ]-?[0-9.]+", "", "G1" + line[2:])
+
+        with self.assertRaisesRegex(ValueError, "from the planned move"):
+            heads.post_setups(
+                setups,
+                machine,
+                post=changed(heads.LinuxCNCBevelPost, straightened),
+                decoder=heads.LinuxCNCBevelDecoder,
+            )
+        self.assertTrue(cut)
+
     def test_the_program_waits_for_the_arc(self):
         kinematics = bridge_mill()
         machine = linuxcnc(kinematics, arc_ok=(0, 3))
@@ -712,7 +816,9 @@ class EdgeConnectBevel(unittest.TestCase):
         lines = done.lines
         self.assertEqual(
             lines[:10],
-            ["G21", "G91", "G40", "M50", "M28", "M75", "M76", "M36 T1", "M37 T1", "G59 V509 F11956"],
+            [
+                *("G21", "G91", "G40", "M50", "M28", "M75", "M76", "M36 T1", "M37 T1", "G59 V509 F11956"),
+            ],
         )
         self.assertEqual(lines[-3:], ["M75", "M76", "M02"])
         fire = next(k for k, line in enumerate(lines) if line.startswith("M07"))
@@ -873,6 +979,79 @@ class EdgeConnectBevel(unittest.TestCase):
             )
         ]
         self.assertAlmostEqual(lengths[0], lengths[1], delta=0.05)
+
+
+class WholeProgram(unittest.TestCase):
+    """``Job.post_program``, as an application releases a program: planned, written, read back and run on the sheet."""
+
+    def posted(self, operation, kinematics, machine, post, decoder, box, start, index):
+        checks = camlib.StreamChecks(stock_contact=camlib.StockContactOptions())
+        j = shared(operation, kinematics, box, start, cell=1, verification=checks)
+        j = replace(j, setups=(replace(j.setups[0], index_position_mm=index),))
+        shown = []
+
+        def show(step):
+            if isinstance(step.update, Update):
+                shown.append((step.line, step.update.motion))
+            self.sheet = step.state
+
+        done = j.post_program(machine=machine, post=post, decoder=decoder, accept={"unchecked_machine"}, on_replay=show)
+        # No rapid, plunge or cut of the torch touches the sheet but with its beam.
+        self.assertEqual(done.findings, ())
+        self.assertEqual(done.accepted, ("unchecked_machine",))
+        self.assertEqual(done.motions, len(shown))
+        return done, shown
+
+    def edges(self, state, box, y):
+        """The sides along X of the plate ``box`` stand (10 - z) tan 30 outside the drawing, on the sheet as the program
+        leaves it."""
+        x0, _, x1, _ = box
+        grid = state.grid
+        cells, spec = grid["cells"], grid["spec"]
+        row = int((y - spec["min_mm"][1]) / ((spec["max_mm"][1] - spec["min_mm"][1]) / cells[1]))
+        middle = (x0 + x1) / 2
+        for k in range(cells[2]):
+            z = (k + 0.5) * THICKNESS / cells[2]
+            o = (THICKNESS - z) * TAN30 + 0.005 / COS30
+            possible, certain = state.ray("x", k * cells[1] + row)
+            (most,) = [s for s in possible if s[0] < middle < s[1]]
+            (least,) = [s for s in certain if s[0] < middle < s[1]]
+            for end, edge, sign in ((0, x0 - o, -1), (1, x1 + o, 1)):
+                # The program is within 0.01 mm of the plan; the rays are 1 mm apart.
+                self.assertGreaterEqual((most[end] - edge) * sign, -0.012)
+                self.assertLessEqual((least[end] - edge) * sign, 0.012)
+                self.assertLess(abs(most[end] - edge), 1)
+                self.assertLess(abs(least[end] - edge), 1)
+
+    def test_linuxcnc_from_where_the_torch_stands_over_its_start(self):
+        # The index position is the torch at the setup's start: the program goes there first.
+        kinematics, start = bridge_mill(), (0, 0, 35)
+        index = kinematics.linear(start, (0, 0), torch().gauge_length_mm)
+        posts = heads.LinuxCNCBevelPost, heads.LinuxCNCBevelDecoder
+        self.posted(cut(), kinematics, linuxcnc(kinematics), *posts, SMALL, start, index)
+        self.edges(self.sheet, (16, 16, 46, 40), 28)
+
+    def test_edge_connect_from_where_the_torch_stands(self):
+        # No index position: the control's program has none, and its head stands upright at 0 as it starts.
+        kinematics = rotator()
+        machine = replace(edge_connect(kinematics), rotary_setup=RotarySetup(start_rotary_deg=(0.0, 0.0)))
+        posts = heads.EdgeConnectPost, heads.EdgeConnectDecoder
+        done, shown = self.posted(following(), kinematics, machine, *posts, LARGE, (0, 0, 35), None)
+        self.edges(self.sheet, WIDE, 65)
+        # An arc is read as many chords, more than one checked record holds: each is the arc's own line.
+        lines = done.text.splitlines()
+        turning = 0
+        for line, motion in shown:
+            code = lines[line - 1].split()[0]
+            if motion["feed_mm_min"] is None:
+                continue
+            axis = motion["axis"]
+            if abs(axis["from_rad"][0] - axis["to_rad"][0]) > 1e-9:
+                self.assertIn(code, ("G02", "G03"))
+                turning += 1
+            else:
+                self.assertEqual(code, "G01")
+        self.assertGreater(turning, 64)
 
 
 def as_dict(event):

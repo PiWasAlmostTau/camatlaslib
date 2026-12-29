@@ -32,7 +32,7 @@ a mill and a lathe, not dimensions suitable for a real machine.
 | `axes` | Three `Axis(drive, min_mm, max_mm)`, XYZ machine-axis travel, limits included ([the travel rule](python.md#the-travel-rule)). Drive is `head`, `table` or `fixed`; a fixed axis has equal limits |
 | `work_offset`, `work_to_machine` | Selected G54..G59.3 and the physical work-to-machine frame, matching the bound post definition. Work X/Y may rotate about upright Z; turning uses upright XZ. `Machine.frame` identifies the CAD/setup frame, not a second physical transform. With `kinematics` the part is placed by `Kinematics.part_to_machine` instead and any setup frame is accepted ([rotary joints](#rotary-joints)) |
 | `kinematics`, `initial_rotary_deg` | Optional: the machine's rotary joints (`camlib.Kinematics`) and where they stand at the start (None: every one at its zero). Without them the model is written and checked as a three-axis one ([rotary joints](#rotary-joints)) |
-| `work_error_min_mm`, `work_error_max_mm` | A common calibration interval around the declared work frame, enclosing zero. Stock, fixtures and commanded work coordinates share this error; it cancels in relative checks where appropriate |
+| `work_error_min_mm`, `work_error_max_mm` | A common calibration interval around the declared work frame, enclosing zero. Stock, fixtures and commanded work coordinates share this error; it cancels in relative checks where appropriate. On a machine with rotary joints the part's share turns with the table; the axes' does only where the control turns the offset too ([multi-axis.md](multi-axis.md), 6.4). An axis at a machine position (the start, a tool change, `G53`) has none |
 | `initial_axes_mm`, `initial_tool` | Actual expected initial machine-axis coordinates and preloaded tool ID, or explicit `None` for an empty spindle/turret station |
 | `tools` | One `ToolCalibration` per program assembly: ID, H/edge register, `body_solids`, and ordered gauge-to-controlled-point XYZ bounds. Milling offsets are axial and contain the assembly gauge length. Lathe offsets are physical turret calibration, never the milling proxy's fake gauge geometry |
 | `bodies` | `MachineBody(id, component, mount, solids, indexed_solids)` rigid convex unions. `Box` or closed outward-wound `ConvexMesh`; concave meshes must be decomposed by the caller. Open, degenerate, inconsistent or nonconvex meshes are refused |
@@ -115,13 +115,25 @@ but does not prove that the intermediate indexing mechanism stays inside the
 envelope. Camlib does not infer it from sampled rotary positions. The declared
 route must finish at the independently decoded tool-change tip/gauge pose.
 
+A waypoint puts its axis exactly there. An axis a route keeps, and every axis where
+the route begins, stands where the program's last words put it: off by the work
+offset's error, turned or not as 6.4 of [multi-axis.md](multi-axis.md) has it, and
+by the length of the tool that was at work. That length still counts once the next
+tool is in its place, until a block names the axis.
+
 Milling tool/holder outer enclosures come from the existing `ToolAssembly`;
 `body_solids` must be empty (a holder given as a model reaches the assembly as
 its swept envelope: `camlib.tools.holder_sections_from_mesh`). Native turning
 geometry shares the planner's hand,
-seat, bore and controlled-point transforms; a turning holder given as a model
-([Tool bodies from a model](operations.md#tool-bodies-from-a-model)) is
-enclosed by the box of each of its slices. For curved face-grooving tools,
+seat, bore and controlled-point transforms: a turning tool is checked as the
+convex solids it is made of, the insert with its clearance as its seat tilts it,
+the holder's outline over its width and a bar, or each slice of a holder given as a
+model ([Tool bodies from a model](operations.md#tool-bodies-from-a-model)). Each
+solid encloses its piece and passes none of its faces by more than
+`options.spatial_resolution_mm` (0.001 mm at the finest), so straight edges are where
+they are and a nose or a round insert has a few planes round it. A drill is its half
+section turned about the axis, and its chuck, drawn from the axis out, stands on both
+sides of it. For curved face-grooving tools,
 whose axisymmetric stock envelope does not locate the physical blade in 3D,
 supply a complete tip-relative convex `body_solids` enclosure. Such custom
 bodies are checked against stock conservatively too: their overlap cannot be
@@ -134,7 +146,8 @@ requires measured `carriage_to_tip_mm` offsets and a complete declared route
 for each tool. With only `tip_within_mm`, the tool-and-stock check can bound
 the new tip's rapid back to the start. The machine model needs the carriage
 position to sweep the turret and its other tools along that rapid, so this
-combination is refused before posting.
+combination is refused before posting, and so is a `machine_position` stated
+only within a bound.
 
 ## What is checked
 
@@ -186,10 +199,11 @@ Continuous separation uses convex face normals and edge cross products.
 Linear relative translation is clipped over the whole time interval; curves
 use interval displacement bounds and bounded subdivision. Point evaluations
 can establish collision witnesses, never whole-path clearance. Tool prisms
-circumscribe the native rotational sections; curved profiles and turning body
-boxes may enclose extra space. Lathe machine-body/stock checks enclose each
-radial stock bin with a box, including its bore and any removed ring: these
-conservative bounds can refuse a physically clear case. They cannot prove a
+circumscribe the native rotational sections; curved profiles and the planes round
+a turning tool's arcs may enclose extra space. Lathe machine-body/stock checks
+enclose the bar, over each length of one radius, with the prism round it (in strips
+across Y on a machine with rotary joints), including its bore and any removed ring:
+these conservative bounds can refuse a physically clear case. They cannot prove a
 physical collision merely because their outer bounds overlap. Milling stock
 lower bounds can establish definite machine-body penetration. Unresolved
 contact, tangency and budget exhaustion are uncertain and refused by default.
@@ -285,6 +299,69 @@ it, index moves included, on the stock the setups share.
 `Model::check_joint_move` (Rust) answers the same question for one move of the
 joints before there is a program: index moves are refused by it, naming the two
 bodies and the angles.
+
+### The second run
+
+After the last block and the declared end route the check follows the program as
+it is run again for the next part ([posts.md](posts.md#run-again-for-the-next-part)
+says what the way is made of). The machine stands where the first run left it,
+with that run's last tool, and the stock is the one the program began with:
+
+- That tool, the head and the other bodies must be clear of the new blank as they
+  stand there.
+- The change to the first tool runs over its declared route from there. Its index
+  envelope is examined where it is changed. The envelope of the first change need
+  not hold the program's last tool: that one is examined itself, on its way there. On
+  a lathe it swings away with the turret, so the envelope of its own change is
+  examined there too.
+- Every opening block runs from where the machine stands to the axes it names. All
+  body pairs are examined over it like a route between machine positions, in the
+  whole box of its ends with `rapid_mode="axis_independent"`. The tool is held to
+  the blank by its own profile, and to the scene's bodies and the first
+  operation's avoid areas, which no crash model has.
+
+A lathe is followed the same way. Its turret stands where the last run put its last
+tool away, and turns there: the first tool's tip is off the start position by the
+difference of the two tools' offsets, and the program's first block takes it there
+([Operations](operations.md#the-first-tool-on-the-next-part)). The declared route
+and index envelope are examined from there, and over that rapid every body: the
+turret with its other tools, what the slide carries, the tailstock, a steady rest,
+guards. The planner has held the tool's own shape to the new bar, the part and the
+chuck. Here its enclosing solids are held to the bar, as over any rapid of a lathe.
+What is found asks for a start further from the work, since a lathe setup ends
+where it starts.
+
+`program_end_route_mm` is what M30 moves: a control that sends Z home at the end
+of the program is clear by that. The work offset's error counts on an axis that
+stands at a machine position, until a block names it, and both tools' lengths where
+another one's put the spindle. An axis the program's own words sent somewhere is
+beside the work as exactly as on the first run, so a clamp that run passed closely
+is passed as closely again.
+
+On a table that is turned the part is off by the offset's error turned with it. The
+axes are off by the error as it was measured where the offset stands still, so the
+tool is off the part by up to twice the error (nothing at zero, all of it at half a
+turn), and by the turned one where the control turns the offset (tool centre point,
+`G254`), so nothing is left. Which it is comes from the posted block
+([Multi-axis machining](multi-axis.md), 6.4); where that is not known either is
+allowed for. An axis that such a control placed before the table turned on keeps the
+error as it was turned then, until a block names it. The machine's bodies, the
+scene and the avoid areas are all held to the same bound.
+Findings are in the report with the route `second_run` and no motion ID. They are
+gated like the others: a violation where the machine certainly passes there, else
+`uncertain`.
+
+With rotary joints the same is done from the angles the program ends at, over the
+machine positions (`G53`) and the turns it makes before its first tool. A program
+that begins with those is brought to one place whatever it finds, but the way
+there, and the turn back with a new blank on the table, are the second run's own.
+A program that was told where its joints start (`start_rotary_deg`,
+`initial_rotary_deg`) and does not turn them all back there itself is not
+followed: they stand where the operator puts them, and the program's premises say
+so.
+
+Not covered: what an operator moves by hand between two parts, and the change to
+a tool other than the program's own last one, when another program ran between.
 
 ## Limits and external premises
 

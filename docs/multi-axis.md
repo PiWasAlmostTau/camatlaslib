@@ -1166,6 +1166,23 @@ a tool change):
 2. the rotary move: law P4, a rapid, the linear joints held;
 3. the approach to the next setup's start, in that setup.
 
+A head that leans (`IndexedSetup::leans`) has its setup's Z aslant of the
+machine's. From the start, or a tool change, at the top of the machine's
+travel, a way over the work that is level in the setup climbs on the
+machine, where there is no room. Where the operation's first move leaves
+the travel so, the run first goes over at the machine's own height to the
+line along the tool through that move's end, and the operation is planned
+from there: down along the tool
+(`StreamProducer::over_the_work`). The move is proven clear of the stock
+as an index move is.
+
+A tool changer with a place of its own (`ToolChangePosition` with `xy_mm`)
+leaves the tool beside the work, where an operation that comes down to its
+clearance height before it goes over would cross what stands there: a rotary
+table's platter reaches higher than the stock's clearance. The run brings the
+tool over at the height the change left it, and the operation is planned from
+there (`StreamProducer::over_from_the_changer`).
+
 with `RotaryClamp { joint, on }` events where the machine declares clamps
 (Haas: "M10/M11 engages/disengages the fourth axis brake. M12/M13
 engages/disengages the fifth axis brake" [Haas mill, p. 245]).
@@ -1227,6 +1244,22 @@ so `q(s) = Rw Fr w(s) + constant`: a rigid image of the setup's tip curve.
   work offset is not touched), so the program is right for the declared
   rotary centres and work offset, which are premises of the machine model
   with their calibration interval, as `work_to_machine` is today.
+  With `e` the error of the work offset, the axes are off by `e` at every
+  angle, and the part, which is where the offset was measured with the
+  table at zero, by `R e` (`R` the work joints' rotation): the tool is off
+  the part by `(R − I) e`, nothing at zero and `2|e|` at half a turn. A
+  mode in which the control turns the offset with the table (tool centre
+  point, `G254`) has the axes off by `R e`, and nothing is left between
+  the two. The machine check bounds what the posted block's mode does
+  (`Checked.offset_turns`), and either where it is not known.
+- *Machine positions.* A `G53` block names the axes' own positions: no
+  offset has a part in it, so the axis stands there exactly
+  (`Checked.machine_mm`) until a block commands it to a work position. The
+  post therefore writes no word for an axis that such a block, or a tool
+  change, has placed and that the next move keeps. At the end of its
+  travel the word would ask for a place that may be beyond it. A way over
+  the work names X and Y both, and before a cut every axis is sent to its
+  work position ([posts.md](posts.md)): the part is where the offset has it.
 - *A head rotary.* The tool axis is not machine Z. A plain length offset
   compensates along machine Z, so the controller must either have a
   tilted-plane or tool-centre-point function, or the program must carry
@@ -1695,6 +1728,58 @@ A move that is not proven is reported as today (`unproven`, with its
 reason); it is never dropped. Proven and unproven are per move of the law
 the controller runs (3.1).
 
+**Setting the cutter on a mesh** (`Placer::seat`, `src/multiaxis/field.rs`).
+The tip of (8.3) comes from the smooth normal, the proof is against the
+facets, and these lie off the smooth surface by up to the mesh's error `e`.
+So a cutter that fits may have facets standing in it, and one that has
+something standing in it may be cutting the part. What tells them apart is
+how deep it is, square to the surface, and not how far it would have to be
+raised along its axis:
+
+> **The lift is no measure of the depth (Proven).** A plane whose normal is at
+> the angle `φ` to the axis and that a ball enters by `d` is cleared by a lift
+> of `d / cos φ`, without bound toward a wall along the axis. In a half-round
+> groove a ball of the groove's own radius `R` meets walls all the way to 90
+> degrees. A facet `d` inside the ball there is cleared only by
+>
+>     lift = √(2 R d − d²)                                        (8.6a)
+
+Proof. The plane: the lift moves the ball off it by `lift · cos φ`. The
+groove: the facet's point is `R − d` from the ball's centre, square to the
+axis; raised by `l` the centre is `√((R − d)² + l²)` from it, which is `R` at
+(8.6a). With `R = 3` and a facet 0.003 mm in, the lift is 0.134 mm: 45 times
+the depth.
+
+The *depth* `D` is the greatest distance from a point of the mesh inside the
+cutter to the cutter's side (`ObliqueSurface::depth`; with stock to leave, the
+cutter grown by it). Let `p` be `path_error_mm`.
+
+1. *What is refused is a cut.* Every point of the mesh is within `e` of the
+   part's surface and a distance changes no faster than its point moves, so the
+   part itself is cut at least `D − e` deep. The facets explain `e`, and setting
+   the contact on its pass a quarter of `p`: with `D > e + p/4` the cutter is in
+   the part, on a level bottom and on a steep wall alike, and the refusal gives `D`.
+2. *What is accepted is proven as before.* The cutter may stand with
+   `D <= min(e + p/4, 0.9 p)`. That is less than `p`, which is all that the
+   proof above lets into the mesh; and that proof is made of every such pose and of every
+   move between them, unchanged. This rule accepts nothing by itself. Where the
+   mesh is too coarse for `p`, so that `0.9 p < D <= e + p/4`, the place is refused
+   for that reason.
+3. *Nothing more is left standing.* Where a lift of at most `p + e` takes
+   the cutter out of the mesh altogether it is raised by that. Where it would
+   need more it is raised only until 2 holds, by `p + e` at most, and not at all
+   where 2 holds already: a ball in its own groove stays on the bottom. (Between
+   once and twice `p + e` the lift goes evenly from the one rule to the other, for a
+   step in it would be a step in the pass.)
+
+At a sharp corner of the cutter `D` is less than how far the corner itself is
+under the surface, by up to `√2` at a right angle. Nothing is accepted on it: 2 is
+decided on the cutter's core, as the proof is, which takes a corner by its whole depth.
+
+What a mesh cannot give is the normal to better than its facets do, and a
+normal off by `δ` moves the ball sideways by `R δ`, into the wall of a groove
+that is its own size. A curve down such a groove has its normals given.
+
 ### 8.5 Tool-axis fields and their smoothing
 
 A field gives each contact sample a wanted axis `a*`:
@@ -1848,6 +1933,77 @@ machining is the same strategy run where the shared stock's possible
 material is above the part by more than the allowance, read from the
 stock as rest machining reads the height field today.
 
+**Grooves.** A pointed cutter has no place in (8.3): at an inclination `κ`
+below `90° - h`, `h` half its angle, the only point whose normals hold `-n` is the
+point itself, and set on the surface it cuts nothing. Its curve is cut into the
+surface instead (`src/multiaxis/groove.rs`): the tip's centre is
+
+    T = p - D n,        D = d - t sin κ                           (8.11)
+
+for the depth `d` and a flat of radius `t`, whose rim is the lowest point.
+
+*The declared groove* is what it leaves in the tangent plane. Across the cut, seen
+along the feed `f`, the cone is a wedge. Its flank toward the unit vector `s`
+(`± n x f`) has the outward normal `u = sin θ s - cos θ n` with `u · a = -sin h`:
+
+    cos(θ + φ) = sin h / ρ,     (ρ sin φ, ρ cos φ) = (a · s, a · n)
+    edge = (t cos h + D cos θ) / sin θ                            (8.12)
+
+(**Proven**: a cone's supporting planes have their outward normal at `90° + h`
+from the axis, and the support of the flat's rim there is `t cos h`.) Upright it is
+`t + d tan h`. `θ` within 0 to 90 degrees on both sides is the condition that the
+tool lies on neither side of its groove and undercuts none.
+
+Four things are proven of the groove cut, against the mesh:
+
+1. *Nothing else is cut.* For each move take the box on the surface that is the
+   declared groove and the stated error (less the mesh's own) wide on either side,
+   and as long as the move and what the cone reaches before and behind it. Where the
+   normal turns about the curve the two ends of a move have the groove on either side
+   of the tip's line, and the box is as wide as both allow. The facets are parted along
+   its planes. The whole cutter, not shrunk, stays more than the mesh's error off
+   every piece outside (8.4's proof), so whatever it opens is inside. A wall that
+   stands up in the box counts as outside from where it is higher than the surface
+   may be there, and so does the far side of a thin part. Faces that go down from
+   the surface's edge may be cut, where a groove runs out; of those that lean under
+   the surface, such as lean by less than `h - κ`. From a point of such a face
+   inside the cone the way up the face, at most `h` from the tool's axis, stays inside
+   it, so the face is open up to the surface. One that leans farther is held to 4.
+2. *The depth.* The tip's line is straight and the facets are flat: the height of
+   the one over the other is linear between the edges it crosses, so its ends give
+   the greatest error, held to `path_error_mm` and the mesh's error.
+3. *The width.* The surface inside the declared groove less the stated error is cut
+   into cells along the curve, and each cell has a place of the cut at which all its
+   corners are inside the cutter by the mesh's error. The cutter is convex, so the cell is; so the
+   surface there is gone. Where the tool leads, its cone is widest beside its point,
+   and the place is taken from the move that has it there.
+4. *No edge is left standing.* Through a face that leans under by more than `h - κ`
+   the point comes out before the edge over it is cut. Say the face `F` rises along `w`,
+   its steepest way, one up for each `w_s` across the cut and `w_f` along it.
+   The groove may run out through `F` where, on the whole cut,
+
+   - `w` stays between the flanks, `- cot θ_right <= w_s <= cot θ_left`, and
+   - every cell of `F` within the declared section less the stated error has a place of
+     the cut at which it is inside the cutter, as in 3.
+
+   **Proven**: a point of `F` in the section, on the side `s` at the height `z` over the
+   tip's centre, is within `edge(z) = (t cos h + z cos θ) / sin θ` of the cut's line, and
+   `edge` grows by `cot θ` for each mm up; so the way up from it along `w` stays in the
+   section, and by the second it is cut all the way to the surface. The opening
+   in `F` is therefore the groove's own section and has no edge over it. Behind it nothing
+   is gone but what lies straight under the opening in the surface: with `κ < h` the cone holds
+   all that is straight above a point of it, so of what the sweep takes every column goes up
+   through the groove. Under `F` there is air; a facet farther down, that has air between it
+   and `F`, is another part of the work and counts as outside. A cut that ends short of the
+   edge fails the second at the edge's own cells, one along the edge the first, one
+   that crosses it askew the second at the corner the round of the cone does not reach.
+   A face within 37 degrees of lying along the surface is no side but the far side of a
+   thin part, and is not cut at all.
+
+Where the surface has the curvature `1/R` across the cut the edge at `x` is off by
+about `x² cot θ / 2R` (**Checked**): nearer on a round, farther in a hollow. That is
+why the error is the caller's to state.
+
 ### 8.8 The strategies
 
 | Strategy | Inputs | Algorithm | Proof obligation | Refused |
@@ -1855,6 +2011,7 @@ stock as rest machining reads the height field today.
 | Surface finishing with an axis field (parallel, scallop, flow, morph passes) | part mesh, cutter, pattern, field, scallop or stepover, feed | existing passes give contact points and normals; stepover by (8.6); axis by 8.5; tip by (8.3) | every move by 8.4; stock against the part by `compare_solid`; decoded replay | a contact whose axis no solution reaches (geometry); a move 8.4 cannot prove after the field's full deviation (would gouge) |
 | Swarf | ruled wall (two guide curves, or a face tested as ruled within tolerance), cylinder or cone, tolerance | 8.6: placement, exact deviation (8.9), stations by 3.4 | (8.9) stated and within tolerance; every move by 8.4 with the wall's allowance set to the stated deviation; replay | stated deviation above tolerance (geometry: that cutter cannot make that wall); wall not ruled within tolerance |
 | Multi-axis contour and rest | curve, face, cutter, field | 8.7 | as finishing | as finishing |
+| Groove along a curve | curve, face, pointed cutter, field, depth, width error | 8.7 | the move through its own opening alone; depth and width (8.7) | an edge off by more than the width error; a lean that undercuts or lies down; an edge left standing over a side it comes out through; anything else in the way |
 | Rotary (section 7) | as 7.5 | 7.1-7.5 | as finishing | 7.6 |
 
 ---
@@ -1928,7 +2085,13 @@ beam.
   axis, through the sheet. The beam's axis is offset from the cut face by
   `k/2` **across the beam**, that is by `k/(2 cos φ)` measured in the
   sheet's plane. The cut's length through the sheet is `s / cos φ`, which
-  is what the declared cutting data must be for.
+  is what the declared cutting data must be for. `k` may be declared by
+  `φ`: a laser's kerf through `s / cos φ` of plate is not the upright one.
+  Each pass then has its own `k`, a move that changes the tilt is proven
+  with the widest it comes by (between two declared angles `k` goes evenly
+  from the one to the other), and the stock asks for `k` by the beam's own
+  angle, so a program read back cuts it by the same rule. Into an inside
+  corner the offsets grow with `k`, to that of the line both faces meet in.
 - **Y and K bevels** (with a land) are two or three passes on one edge: a
   vertical pass and one or two bevel passes, each placed by the rule
   above with its own top or bottom reference; the order is declared.
@@ -2278,8 +2441,8 @@ prove, which is today's rule.
 | Q6 | How LinuxCNC configurations switch between identity and tool-centre-point kinematics was not read (it is per configuration). | A declared dialect command pair; refuse tool-centre-point posting when it is not declared. |
 | Q7 | How the tolerance is shared. | Checks run on the lowered motion (3.1), so the lowering tolerance is not part of the gouge budget; it only decides the plan's fidelity. Keep three separate declared values: `Machine.tolerance_mm` (decode and lowering), `SweepOptions.axis_error_mm` (stock bounds), `Options.gouge_tolerance_mm` (the proof). |
 | Q8 | Rotary word decimals. | A required dialect field; 10.6 makes the post refuse a program whose rounding exceeds the tolerance, so a coarse rotary word is found before export. |
-| Q9 | The speed of the general sweep and proof. | Unknown until built. Packages 7, 9 and 10 each add a benchmark workload and are judged on it (AGENTS.md rule 7); nothing in this plan claims a speed. |
-| Q10 | Bevel heads' controllers. | Answered for EDGE Connect ([multi-axis-controllers.md](multi-axis-controllers.md), 6) and LinuxCNC; both are posted. Another control needs its own manual. |
+| Q9 | The speed of the general sweep and proof. | Built, and measured by the benchmark workloads of each package (`bench/`), which every change is judged on (AGENTS.md rule 7). |
+| Q10 | Bevel heads' controllers. | Answered for EDGE Connect ([multi-axis-controllers.md](multi-axis-controllers.md), 6) and LinuxCNC, and for a laser head on a SINUMERIK 840D sl ([posts.md](posts.md), "Bevel heads"); all are posted. Another control needs its own manual. |
 | Q11 | ISO 841 was not opened. | The engine cites NIST's statement of the same convention and declares every axis vector explicitly, so nothing depends on the standard's text. Buy it only if a customer contract names it. |
 
 ---

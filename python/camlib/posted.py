@@ -34,7 +34,7 @@ _LIMIT = 512 * 1024
 # within a bound carries (#424; turning::ops::REGROUP_READ_BACK in the
 # engine). Change both together.
 _REGROUP_READ_BACK = 'the tool change as the posted program was read back'
-_MANIFEST_LIMIT = 2 * 1024 * 1024
+_MANIFEST_LIMIT = 64 * 1024 * 1024
 _FRAME = struct.Struct('<8sQI32s32s')
 _CHUNK = struct.Struct('<QIIQQQQ32s')
 _MOVE = struct.Struct('<QIIQ32s')
@@ -233,6 +233,9 @@ def _check_lathe_tool_change(machine, config):
     # the same machine mode, with the bound in place of the offsets.
     within = change.get('tip_within_mm')
     stated = getattr(machine, 'tool_change_tip_within_mm', None)
+    if change['mode'] == 'machine_position_within' or mode == 'machine_position':
+        _check_place_to_change(machine, change)
+        return
     kept = change['mode'] in ('carriage_kept', 'carriage_kept_within')
     if kept != (mode == 'preserve_carriage'):
         if kept:
@@ -277,8 +280,7 @@ def _check_lathe_tool_change(machine, config):
             native.check_lathe_machine_route(json.dumps(change))
         if machine.tip_travel_mm is not None:
             # Check the regroup region against tip_travel_mm before any
-            # simulation or program is written (#432). The first tool is
-            # already mounted at the start position (nothing to regroup).
+            # simulation or program is written (#432).
             active = None
             for op in turning['operations']:
                 tool = op['tool']
@@ -337,6 +339,42 @@ def _check_lathe_tool_change(machine, config):
             )
 
 
+def _check_place_to_change(machine, change):
+    """The control takes the carriage to a place of its own to change tools, known within a bound: the setup and the
+    machine both say so, with the same place and the same bound. No offset is read and no table position; each change
+    is checked in the posted output (its T word, then its rapid to the start position)."""
+    from .turning import TurnToolChange
+
+    at, within = change.get('tip_at_mm'), change.get('tip_within_mm')
+    stated = (machine.tool_change_tip_at_mm, machine.tool_change_tip_within_mm)
+    if change['mode'] != 'machine_position_within':
+        raise ValueError(
+            'the machine takes the carriage to a place of its own at every tool change '
+            f'(tool_change_position_mode="machine_position"), but the setup\'s tool change is {change["mode"]}: plan '
+            f'with Setup(tool_change=TurnToolChange.machine_position(tip_at_mm={stated[0]}, tip_within_mm={stated[1]}))'
+        )
+    said = TurnToolChange.machine_position(tip_at_mm=tuple(at), tip_within_mm=tuple(within))
+    if machine.tool_change_position_mode != 'machine_position':
+        raise ValueError(
+            'the setup says the control takes the carriage to a place of its own to change tools '
+            f'(TurnToolChange.machine_position(tip_at_mm={said.tip_at_mm}, tip_within_mm={said.tip_within_mm})), but '
+            f'the machine\'s tool_change_position_mode is "{machine.tool_change_position_mode}": declare '
+            'tool_change_position_mode="machine_position" with the same tool_change_tip_at_mm and '
+            "tool_change_tip_within_mm if its control does, or plan with the machine's tool change"
+        )
+    if (said.tip_at_mm, said.tip_within_mm) != stated:
+        raise ValueError(
+            f'the setup checks each tool change with the tools\' tips within {said.tip_within_mm} of {said.tip_at_mm} '
+            f'(tip_within_mm and tip_at_mm), but the machine states {stated[1]} and {stated[0]} '
+            '(tool_change_tip_within_mm and tool_change_tip_at_mm): one lathe changes tools at one place; state the '
+            'same values in both'
+        )
+    if machine.crash_model is not None:
+        from ._buffers import native
+
+        native.check_lathe_machine_route(json.dumps(change))
+
+
 def _is_stop(events):
     kinds = [e['kind'] for e in events]
     return sorted(kinds) == ['coolant', 'spindle'] and all(
@@ -371,13 +409,18 @@ class OperationEvents:
     about posted stock; PostedRun performs and retains its own configured checks.
     ``reuse_active_tool`` omits identical native boundary tool assignments only
     when they declare no change to the current pose. Real changes remain events.
-    With it, an operation that continues with the same tool, spindle speed and
-    direction, coolant and work offset also omits the previous operation's
-    spindle/coolant stop and its own restart (as commercial CAM does between
-    sections). Any difference keeps every stop and start. Segmented runs never
-    merge across a segment boundary. ``active_tool`` is the assignment (tool,
-    number, length register) already in the spindle where the run starts: the
-    setup before it in the same program left it there.
+    With it, an operation that continues with the same tool, work offset, pose
+    and spindle direction omits the previous operation's spindle/coolant stop
+    and tool change, emitting only a changed spindle speed and/or coolant mode
+    (LinuxCNC 2.9 S/M3/M4/M7–M9; Haas 96-8210 Rev N pp. 432–434; FANUC
+    B-63844EN/02 ch. 9 & pp. 114–116; SINUMERIK 808D 6FC5398-4DP10-0BA7;
+    Centroid CNC12 ch. 13; A-LNC V01.02 pp. 3, 9; GRBL 1.1h gcode.c; see
+    docs/posts.md#same-tool-continuation). A different tool, number, length
+    register, pose, work offset or reversed spindle direction keeps every stop
+    and start. Segmented runs never merge across a segment boundary.
+    ``active_tool`` is the assignment (tool, number, length register) already
+    in the spindle where the run starts: the setup before it in the same
+    program left it there.
     """
 
     def __init__(
@@ -500,20 +543,42 @@ class OperationEvents:
                 return update.motion
 
     def _continue(self, events):
-        """Begin events after any held stop: all-or-nothing modal continuation."""
+        """Begin events after any held stop: keep the spindle running across
+        same-tool operations (same work offset, pose and spindle direction),
+        emitting only a changed spindle speed and/or coolant mode.
+
+        Supported by modal S/M3/M4 updates in LinuxCNC 2.9 ("It is OK to
+        program an S word whether the spindle is turning or not"), Haas NGC
+        (96-8210 Rev N pp. 432–434), FANUC 0i-MB (B-63844EN/02 ch. 9),
+        SINUMERIK 808D (6FC5398-4DP10-0BA7 "Spindle speed S, directions of
+        rotation"), Centroid CNC12 (ch. 13), LNC (A-LNC V01.02 pp. 3, 9),
+        GRBL 1.1h (gcode.c spindle_sync) and Carvera. Reversing direction
+        (cw <-> ccw) keeps M5 first (as in the SINUMERIK 808D example and
+        builder PMC rules); active coolant switches emit M9 first in
+        on_coolant (LinuxCNC M7/M8 and GRBL allow both active together)."""
         begin = _begin_modal(events)
         held, self._held = self._held, None
         modal = None if begin is None else begin[0]
-        # Same offset, tool, spindle and coolant as the running state, and the
-        # tool change declares no pose change: nothing would change on the machine.
         if (
             held is not None
             and modal is not None
-            and modal == self._modal
+            and self._modal is not None
+            and modal[0] == self._modal[0]
             and modal[1] == self._active_tool
             and begin[1] == self._position
+            and modal[2][1] == self._modal[2][1]
         ):
-            return []
+            prev = self._modal
+            self._modal = modal
+            if modal == prev:
+                return []
+            by = {e['kind']: e for e in events}
+            out = []
+            if modal[2] != prev[2]:
+                out.append(by['spindle'])
+            if modal[3] != prev[3]:
+                out.append(by['coolant'])
+            return out
         self._modal = modal
         return (held or []) + events
 
@@ -575,6 +640,10 @@ class PostedRun(RecordedRun):
             raise ValueError("the posted replay's rapid rate is the machine's (Machine.rapid_mm_min)")
         options['rapid_mm_min'] = machine.rapid_mm_min
         planned_tool_change = options.pop('planned_tool_change', None)
+        # The avoid areas of the program's first moves, as their dicts: the
+        # replayed moves have none, and a second run's way to its start keeps
+        # out of them (`check_machine`).
+        self._avoid = list(options.pop('avoid', None) or ())
         if getattr(machine, 'kinematics', None) is not None:
             # In the setup's own coordinates, which turn with the machine.
             options['tool_change'] = planned_tool_change
@@ -643,8 +712,8 @@ class PostedRun(RecordedRun):
             self._engine.beginning_operation = beginning
             self._begin = self._engine.begin(self._source_header, run_id=run_id, cancel=self._post_cancel)
             begin = self._begin.data
-            # A lathe whose tool change keeps the carriage within a bound
-            # regroups every new tool to the start position as the program
+            # A lathe whose tool change is known within a bound regroups
+            # every new tool to the start position as the program
             # writes it, at the output resolution (#424). Where the start is
             # off that resolution's grid, the replay checks each change from
             # the written point; a refusal there names the setup's start and
@@ -689,8 +758,14 @@ class PostedRun(RecordedRun):
                 owner.segmented = True
             self._ahead = []
             start = tuple(begin['decoded_initial_position_mm'])
+            # The decoded start, where the replay sets out from elsewhere (`_first_tool_stands`).
+            self._decoded_start = None
             if getattr(machine, 'kinematics', None) is not None:
                 start = self._first_pose(start, options)
+            elif self._table_off_words(options.get('tool_change'), start):
+                begins = self._first_tool_stands(options['tool_change'], start)
+                if begins != start:
+                    start, self._decoded_start = begins, start
             super().__init__(
                 stock,
                 self._source_header.tools,
@@ -718,6 +793,39 @@ class PostedRun(RecordedRun):
             if axis is not None and options.get('indexed') is not None:
                 options['indexed'] = dict(options['indexed'], start_axis=axis)
             return tuple(motion.curve.start)
+        return start
+
+    def _table_off_words(self, change, start):
+        """Whether a program that begins with one of these tools has it beside its table pose, since no word of the
+        output says that pose's X or Y (``GCodeDecoder.stand_where_named``), and not where the replay starts
+        anyway."""
+        tips = getattr(change, 'tips_mm', None)
+        decoder = self._engine.decoder
+        if tips is None or decoder is None:
+            return False
+
+        def stands(tool, tip):
+            return tuple((decoder.stand_on_words if tool in decoder.beams else decoder.stand_where_named)(tip))
+
+        return any(stands(tool, tip) not in (tuple(tip), start) for tool, tip in tips)
+
+    def _first_tool_stands(self, change, start):
+        """Where the program's own words have its first tool after its change, up to half a step of the output beside
+        its table pose: the replay's moves set out from there. The table holds the declared pose, which every later
+        change to the tool leaves it at. ``start`` where the words say the pose. Posts as far as that change and keeps
+        the chunks for the journal."""
+        machine = self._engine.machine
+        half = 0.5 * (25.4 if machine.output_units == 'inch' else 1.0) * 10.0**-machine.decimals * (1 + 1e-9)
+        self._leading = self._engine.consume_events(self._events, cancel=self._post_cancel)
+        for chunk in self._leading:
+            self._ahead.append(chunk)
+            effects = (e for c in chunk.data['checked'] for e in c.get('control_effects') or ())
+            event = next((e for e in effects if e['kind'] == 'tool_change'), None)
+            if event is None:
+                continue
+            tip, at = change.tip(event['tool']), tuple(event['position_after_mm'])
+            near = tip is not None and at[2] == tip[2] and all(abs(at[k] - tip[k]) <= half for k in (0, 1))
+            return at if near and at != tuple(tip) else start
         return start
 
     def _describe_error(self, text):
@@ -756,6 +864,10 @@ class PostedRun(RecordedRun):
                     'not controller execution'
                 ),
             )
+            if self._avoid:
+                manifest['avoid'] = self._avoid
+            if self._decoded_start is not None:
+                manifest['decoded_initial_position_mm'] = list(self._decoded_start)
             for key in ('nominal_normal_acceleration', 'nominal_axis_feed', 'motion_scheduling'):
                 if key in self._begin.data:
                     manifest[key] = self._begin.data[key]
@@ -1024,7 +1136,17 @@ class PostedRun(RecordedRun):
                 max_chunk_bytes=self._post_largest,
                 **({'arc_output': arc} if (arc := self._arc_output_status()) is not None else {}),
                 **({'motion_scheduling': deepcopy(self._post_scheduling)} if self._post_scheduling is not None else {}),
+                **({'premises': list(premises)} if (premises := self.premises) else {}),
             )
+
+    @property
+    def premises(self):
+        """What the program rests on besides the machine's declaration, one sentence each (a machine that must stand
+        at the setup's start each time the program is run)."""
+        saved = getattr(self, '_post_premises', None)
+        if saved is not None:
+            return tuple(saved)
+        return tuple(getattr(getattr(self, '_engine', None), 'premises', ()))
 
     def _arc_output_status(self):
         # Live lowered runs report their engine's counts; reopened snapshots
@@ -1295,6 +1417,9 @@ class PostedRun(RecordedRun):
 
         Replays stock with the native kernel. This checks declared geometry
         and controller routes, not the physical setup on a real machine.
+        A mill's program is also followed as it is run again for the next
+        part, from where it ends to its start (docs/posts.md, "Run again for
+        the next part"); without a model that is all that is checked.
         """
         from ._buffers import native
         from .playback import _JournalFiles
@@ -1307,31 +1432,73 @@ class PostedRun(RecordedRun):
         if model is None:
             from .export import unchecked_machine
 
-            return unchecked_machine()
+            return unchecked_machine(self._second_run(manifest))
         # Configuration errors are actionable errors, never clear results.
+        stock = self.wait_ready().payload.tobytes()
+        if "decoded_initial_position_mm" in manifest:
+            # The machine itself starts where the setup does.
+            stock = _encode(dict(json.loads(stock), initial_position_mm=manifest["decoded_initial_position_mm"]))
         session = native.MachineCrashSession(
             _encode(model).decode(),
-            self.wait_ready().payload.tobytes().decode(),
+            stock.decode(),
             _encode(manifest["definition"]).decode(),
         )
-        identity_json = _encode(self._post_identity).decode()
+        if manifest.get("avoid"):
+            session.keep_off(_encode(manifest["avoid"]).decode())
         cancel = getattr(self, "_post_cancel", None)
         with _JournalFiles(self.directory) as files:
             try:
                 for index in range(self._post_chunks):
-                    raw, first, last, _, count, _ = self._read_post_raw(index, files, verify_manifest=False)
-                    payload = self._unpack_post_payload(index, raw)
-                    try:
-                        native.validate_post_chunk_payload(
-                            payload, identity_json, self._post_run_id, first, last, count, False
-                        )
-                        chunk_text = payload.decode("utf-8")
-                    except (ValueError, UnicodeDecodeError) as error:
-                        raise ProtocolError(str(error)) from error
-                    session.push(chunk_text, cancel)
+                    session.push(self._chunk_text(index, files), cancel)
                 return json.loads(session.finish(self.posting_status()["checked_motions"], cancel))
             except ValueError as error:
                 return json.loads(session.incomplete(str(error)))
+
+    def _chunk_text(self, index, files):
+        """One retained chunk's JSON, verified, for a native check."""
+        from ._buffers import native
+
+        raw, first, last, _, count, _ = self._read_post_raw(index, files, verify_manifest=False)
+        payload = self._unpack_post_payload(index, raw)
+        try:
+            identity = _encode(self._post_identity).decode()
+            native.validate_post_chunk_payload(payload, identity, self._post_run_id, first, last, count, False)
+            return payload.decode("utf-8")
+        except (ValueError, UnicodeDecodeError) as error:
+            raise ProtocolError(str(error)) from error
+
+    def _second_run(self, manifest):
+        """What the program meets when it is run again for the next part, without a declared machine: read from its
+        first blocks and from where it ends, and nothing of the job is replayed."""
+        from ._buffers import native
+        from .playback import _JournalFiles
+
+        run = native.SecondRun(
+            _encode(manifest["definition"]).decode(),
+            self.wait_ready().payload.tobytes().decode(),
+            _encode(manifest.get("avoid", [])).decode(),
+        )
+        if not run.follows():
+            return ()
+        with _JournalFiles(self.directory) as files:
+            read = 0
+            while read < self._post_chunks:
+                read += 1
+                if run.push(self._chunk_text(read - 1, files)):
+                    break
+            # Its end: the last chunk that moves an axis or changes the tool, and the blocks after it.
+            end = []
+            for index in range(self._post_chunks - 1, read - 1, -1):
+                end.append(self._chunk_text(index, files))
+                if any(
+                    check["motion"] is not None
+                    or any(e["kind"] == "tool_change" for e in check.get("control_effects") or ())
+                    for check in json.loads(end[-1])["checked"]
+                ):
+                    break
+            for text in reversed(end):
+                run.push(text)
+        return tuple(json.loads(run.finish(getattr(self, "_post_cancel", None))))
 
     def check_release(self, *, accept=(), timeout=300):
         """Run the export gate without collecting text or writing an NC file.
@@ -1391,6 +1558,7 @@ class PostedRun(RecordedRun):
             unchecked=unchecked(self._verification_config(), turning=self._config.get('turning') is not None)
             + (("machine",) if machine["status"] == "unchecked_machine" else ()),
             material=material,
+            premises=self.premises,
         )
 
     def _iter_export_line_chunks(self):

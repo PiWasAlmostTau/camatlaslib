@@ -71,20 +71,36 @@ declared on the setup and the machine (see
 | No axis moves and the new offset applies: the point moves by the difference of the two tools' offsets | `TurnToolChange.carriage_kept()` and each `TurnToolSetting.carriage_to_tip_mm` | `tool_change_position_mode="preserve_carriage"`, each `ToolSetting.carriage_to_tip_mm` |
 | The same, with the offsets only in the control's offset table | `TurnToolChange.carriage_kept(tip_within_mm=(radius, z))`: one bound on how far any tool's tip can be from any other's | `tool_change_position_mode="preserve_carriage"`, `tool_change_tip_within_mm=(radius, z)` |
 | The carriage is at a fixed machine position | `TurnToolChange.machine_position(radius_mm, z_mm)` and each `carriage_to_tip_mm` | `"table"`, each `position_after_mm=change.tip_mm(setting)` |
+| The same, with the offsets only in the control's offset table | `TurnToolChange.machine_position(tip_at_mm=(radius, z), tip_within_mm=(radius, z))` ([within a bound](operations.md#a-machine-position-within-a-stated-bound)) | `"machine_position"`, `tool_change_tip_at_mm` and `tool_change_tip_within_mm` the same |
 
 Which of these your control and turret do (how the geometry offset is
 applied, and whether the tool-change routine moves an axis) is in FANUC's
 manual and the machine builder's documentation: check it there, camlib
-assumes none.
+assumes none. FANUC gives two ways, by bit 4 (LGT) of parameter No. 5002
+(B-64604EN-1/01, 5.1.5, p. 144-145): with LGT = 0 the geometry offset is a
+shift of the coordinate system, "started ... when a T code is specified",
+and no axis moves, so the new tool's point is not where the old one's was
+(the second or third row above). Only with LGT = 1 and LWM (bit 6) = 0 does
+the tool move by the offset at the T code (the first row). With LGT = 1 and
+LWM = 1 it moves with the next axis command, which is the third row's rapid.
 
-With `tool_change_tip_within_mm` each `T<tt><oo>` after the first is
-followed by the rapid of the new tool's tip to the job's start position
-(`T0202`, then `G0 X120. Z80.`): the one rapid here that may move both
-axes at once. The new tool has been checked everywhere
+After the program's first `T<tt><oo>`, whichever row it is, comes the rapid of
+X and Z to the job's start position (`T0101`, then `G0 X60. Z20.`). camlib
+starts a program with its first tool there. Run again for the next part, that
+is only so once the tool is brought there: `T0101` finds the turret where the
+last tool was put away, and with no axis moving (the second and third row) the
+first tool's tip is off the start by the difference of the two offsets. The first
+tool is checked over that way against the new bar, by its stated offset or within
+the bound, and a start too close is refused
+([The first tool on the next part](operations.md#the-first-tool-on-the-next-part)).
+
+With `tool_change_tip_within_mm` each later `T<tt><oo>` is followed by the same
+rapid (`T0202`, then `G0 X120. Z80.`). These are the only rapids here that may
+move both axes at once. A tool after the first has been checked everywhere
 within the bound of where the old one stopped, and so on every path that
 rapid can take (see
 [The carriage kept within a stated bound](operations.md#the-carriage-kept-within-a-stated-bound)).
-Read back, any other block after the `T` word is refused.
+Read back, any other block after such a `T` word is refused.
 
 Arcs need exactly consistent words (`radius_tolerance_mm=0`) within
 `min(machine.tolerance_mm, setup.tolerance_mm)`: an arc that cannot be written

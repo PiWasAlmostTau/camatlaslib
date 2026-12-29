@@ -30,6 +30,36 @@ pub fn plane_name(p: Plane) -> &'static str {
     }
 }
 
+/// The refusal of a move whose tool, length, offset or source is not known.
+const UNKNOWN_STATE: &str = "NC motion with unknown attribution/tool/length/offset";
+
+/// `GCodeDecoder.stand_on_words`: a head that carries a beam, put somewhere by
+/// the control (the start, a tool table). X and Y are taken as their words say
+/// them, within half a step of the output: the program names them before the
+/// beam fires, and that block then moves nothing by its own numbers.
+fn stand_on_words(machine: &Machine, mut point: Vec3) -> Result<Vec3, String> {
+    let (unit, decimals) = (machine.unit(), machine.decimals as usize);
+    for v in &mut point[..2] {
+        let text = format!("{:.decimals$}", *v / unit);
+        *v = text.parse::<f64>().map_err(|e| e.to_string())? * unit;
+    }
+    Ok(point)
+}
+
+/// `GCodeDecoder.stand_where_written`: where a lathe's program starts whose T
+/// words move no axis (`preserve_carriage`). Every tool, the first too, is
+/// brought to the start position by its words, X as the control reads it, so
+/// the start is where they put it (#424).
+fn stand_on_lathe_words(machine: &Machine, mut point: Vec3) -> Result<Vec3, String> {
+    let (unit, decimals) = (machine.unit(), machine.decimals as usize);
+    let x = if machine.dialect.x_diameter { 2. } else { 1. };
+    for (axis, scale) in [(0, x), (2, 1.)] {
+        let text = format!("{:.decimals$}", scale * point[axis] / unit);
+        point[axis] = text.parse::<f64>().map_err(|e| e.to_string())? * unit / scale;
+    }
+    Ok(point)
+}
+
 /// The source motion a block is read for (attribution only).
 #[derive(Clone)]
 pub struct Context {
@@ -218,11 +248,20 @@ pub struct Decoder {
     holding: bool,
     /// The program's declared start, and the tool change whose regroup
     /// rapid is still to be read (a lathe's `preserve_carriage` with
-    /// `tool_change_tip_within_mm`, #421): until that block is read the new
+    /// `tool_change_tip_within_mm`, #421, or its `machine_position`): until that block is read the new
     /// tool's point is known only within the bound, and every other block
     /// is refused.
     start: Vec3,
     regroup: Option<Event>,
+    /// A lathe's first tool goes to the start by its words too: whether that
+    /// is still due, and where the regroup rapid goes.
+    first_due: bool,
+    regroup_at: Vec3,
+    /// A mill's travel around its start, once the engine has said the program
+    /// names X and Y before the tool first comes down (`stand_at_start`), and
+    /// whether the active tool is the program's first.
+    room: Option<crate::first_descent::StartRoom>,
+    first_tool: bool,
 }
 
 impl Decoder {
@@ -268,9 +307,22 @@ impl Decoder {
             arc_word_mismatch_mm: d.arc_word_mismatch_mm,
         })?;
         Ok(Self {
-            position: initial_position,
+            position: if !beam_tools.is_empty() {
+                stand_on_words(machine, initial_position)?
+            } else if d.is_lathe()
+                && ["preserve_carriage", "machine_position"]
+                    .contains(&machine.tool_change_position_mode.as_str())
+            {
+                stand_on_lathe_words(machine, initial_position)?
+            } else {
+                initial_position
+            },
             start: initial_position,
             regroup: None,
+            first_due: false,
+            regroup_at: initial_position,
+            room: None,
+            first_tool: false,
             units: None,
             plane: None,
             ready: d
@@ -318,6 +370,31 @@ impl Decoder {
             holding: false,
             machine: machine.clone(),
         })
+    }
+
+    /// The program names X and Y before the tool first comes down
+    /// (`post::DefaultPost::name_the_start`), where the declared `room` allows
+    /// the words: the place it starts, or its first tool change leaves it, is
+    /// then taken as they say it (`GCodeDecoder.stand_where_named`), so that
+    /// block moves nothing by the program's own numbers.
+    pub fn stand_at_start(
+        &mut self,
+        room: Option<crate::first_descent::StartRoom>,
+    ) -> Result<(), String> {
+        self.room = room;
+        self.stand_where_named()
+    }
+    fn stand_where_named(&mut self) -> Result<(), String> {
+        if let Some(room) = &self.room {
+            let may = room.may_name(self.position, 0.);
+            let words = stand_on_words(&self.machine, self.position)?;
+            for ((at, word), may) in self.position.iter_mut().zip(words).zip(may) {
+                if may {
+                    *at = word;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn validate_initialized(&self) -> Result<(), String> {
@@ -470,20 +547,12 @@ impl Decoder {
                     .decode(line, self.position, self.units, self.plane)?
             {
                 self.validate_initialized()?;
-                let Some(context) = context else {
-                    return Err("NC motion with unknown attribution/tool/length/offset".into());
-                };
-                if self.active.is_none()
-                    || self.length.is_none()
-                    || self.offset.is_none()
-                    || self.tool_pending
-                {
-                    return Err("NC motion with unknown attribution/tool/length/offset".into());
-                }
+                self.require_motion_state()?;
                 let end = decoded.curve.end();
                 if matches!(decoded.curve, Curve::Line { .. }) && end == self.position {
                     return Ok(vec![]);
                 }
+                let context = context.ok_or(UNKNOWN_STATE)?;
                 let event = self.motion_event(
                     context,
                     decoded.curve,
@@ -857,7 +926,8 @@ impl Decoder {
                         return Err("unexpected global length command".into());
                     }
                     used.insert(letter(&d.length_word));
-                    output.push(self.length(get(&d.length_word))?);
+                    let change = self.length(get(&d.length_word))?;
+                    output.extend(self.in_place(change, false));
                 }
                 "spindle_orient" => {
                     let Some(edge) = d
@@ -1115,15 +1185,7 @@ impl Decoder {
                 self.selected = Some((number / 100) as u32);
                 let regroup = self.activate((number / 100) as u32)?;
                 let change = self.length(Some((number % 100) as f64))?;
-                if regroup {
-                    // The tool's point is not known until its regroup rapid
-                    // is read: the change is reported with that block, and
-                    // until then the tool transition is not complete.
-                    self.regroup = Some(change);
-                    self.tool_pending = true;
-                } else {
-                    output.push(change);
-                }
+                output.extend(self.in_place(change, regroup));
             } else if d.tool_change == "direct_t" {
                 self.activate(number as u32)?;
             }
@@ -1141,21 +1203,21 @@ impl Decoder {
                 self.length = None;
                 self.ready.insert("length".into());
             } else {
-                output.push(self.length(Some(number))?);
+                let change = self.length(Some(number))?;
+                output.extend(self.in_place(change, false));
             }
         }
         unused(&values, &used)?;
         Ok(output)
     }
 
-    fn require_motion_state(&self, context: Option<&Context>) -> Result<(), String> {
-        if context.is_none()
-            || self.active.is_none()
+    fn require_motion_state(&self) -> Result<(), String> {
+        if self.active.is_none()
             || self.length.is_none()
             || self.offset.is_none()
             || self.tool_pending
         {
-            return Err("NC motion with unknown attribution/tool/length/offset".into());
+            return Err(UNKNOWN_STATE.into());
         }
         Ok(())
     }
@@ -1170,8 +1232,7 @@ impl Decoder {
         let d = self.machine.dialect.clone();
         let mut used = BTreeSet::new();
         self.validate_initialized()?;
-        self.require_motion_state(context)?;
-        let context = context.unwrap();
+        self.require_motion_state()?;
         let units = self.units.ok_or("NC motion with unknown units")?;
         let get = |w: &str| {
             values
@@ -1200,6 +1261,17 @@ impl Decoder {
         {
             return Err("NC feed differs from the feed per revolution in effect (G95 F)".into());
         }
+        let Some(context) = context else {
+            // Outside a planned move a block may only name the position the
+            // machine is at (the post does before a beam fires, and before
+            // cutter compensation turns on): the check holds the axes it names
+            // to their work position. Anything that moves needs its move.
+            if !["rapid", "linear"].contains(&effect) || end != start {
+                return Err(UNKNOWN_STATE.into());
+            }
+            unused(values, &used)?;
+            return Ok(None);
+        };
         let mut curve = Curve::Line { start, end };
         if effect == "arc_cw" || effect == "arc_ccw" {
             let plane = self.plane.ok_or("NC motion with unknown plane")?;
@@ -1781,10 +1853,9 @@ impl Decoder {
     ) -> Result<Event, String> {
         let d = self.machine.dialect.clone();
         self.validate_initialized()?;
-        self.require_motion_state(context).map_err(|_| {
-            "NC threading move with unknown attribution/tool/length/offset".to_string()
-        })?;
-        let context = context.unwrap();
+        let unknown = "NC threading move with unknown attribution/tool/length/offset";
+        self.require_motion_state().map_err(|_| unknown)?;
+        let context = context.ok_or(unknown)?;
         if self.cycle_active || self.rpm <= 0. || self.css.is_some() {
             return Err(
                 "threading needs the spindle running at a fixed rpm (G97) and no active cycle"
@@ -1825,8 +1896,27 @@ impl Decoder {
         ))
     }
 
-    /// What a program owes after a T word under `tool_change_tip_within_mm`
-    /// (`GCodeDecoder._regroup_problem`).
+    /// The events of a tool change whose last word is read
+    /// (`GCodeDecoder._in_place`): the change, or on a lathe whose tool's
+    /// point is not known until its regroup rapid is read none yet. It is then
+    /// reported with that block, and until then the tool transition is not
+    /// complete.
+    fn in_place(&mut self, change: Event, regroup: bool) -> Option<Event> {
+        if !regroup && !self.first_due {
+            return Some(change);
+        }
+        self.regroup_at = if self.first_due {
+            self.position
+        } else {
+            self.start
+        };
+        self.regroup = Some(change);
+        self.tool_pending = true;
+        None
+    }
+
+    /// What a program owes after a lathe's first tool change, or a T word
+    /// under `tool_change_tip_within_mm` (`GCodeDecoder._regroup_problem`).
     fn regroup_problem(&self) -> String {
         let d = &self.machine.dialect;
         let within = self.machine.tool_change_tip_within_mm.unwrap_or_default();
@@ -1834,6 +1924,28 @@ impl Decoder {
             Some(Event::ToolChange { tool, .. }) => tool.as_str(),
             _ => "",
         };
+        if let Some([r, z]) = self.machine.tool_change_tip_at_mm {
+            return format!(
+                "after the tool change to {tool:?} its tip is only known to be within radius ±{} mm, z ±{} mm (tool_change_tip_within_mm) of radius {r}, z {z} mm, where the machine changes tools (tool_change_tip_at_mm), so the next block must be the rapid of both axes to the start position, radius {}, z {} mm ({} {}.. {}..), and nothing else; ",
+                within[0],
+                within[1],
+                self.regroup_at[0],
+                self.regroup_at[2],
+                d.code("rapid").unwrap_or("G0"),
+                d.axes[0],
+                d.axes[2]
+            );
+        }
+        if self.first_due {
+            return format!(
+                "the first T word is followed by the rapid of X and Z to the program's start position, radius {}, z {} mm ({} {}.. {}..), and nothing else (run again, the program finds the turret with the last tool's offset in force, and the tip of {tool:?} is off the start by the difference of the two); ",
+                self.regroup_at[0],
+                self.regroup_at[2],
+                d.code("rapid").unwrap_or("G0"),
+                d.axes[0],
+                d.axes[2]
+            );
+        }
         format!(
             "after the tool change to {tool:?} its tip is only known to be within radius ±{} mm, z ±{} mm of where the tool before it stopped (the machine keeps the carriage and states tool_change_tip_within_mm), so the next block must be the rapid of both axes to the start position, radius {}, z {} mm ({} {}.. {}..), and nothing else; ",
             within[0],
@@ -1846,9 +1958,9 @@ impl Decoder {
         )
     }
 
-    /// The block after a T word under `tool_change_tip_within_mm`: the
-    /// regroup rapid, and nothing else (`GCodeDecoder._read_regroup`). Only
-    /// then is the position known.
+    /// The block after a lathe's first tool change, or a T word under
+    /// `tool_change_tip_within_mm`: the regroup rapid, and nothing else
+    /// (`GCodeDecoder._read_regroup`). Only then is the position known.
     fn read_regroup(&mut self, rapid: bool, values: &[(char, f64)]) -> Result<Vec<Event>, String> {
         let d = self.machine.dialect.clone();
         let get = |w: &str| {
@@ -1871,7 +1983,7 @@ impl Decoder {
             self.start[1],
             z * units,
         ];
-        if (0..3).any(|k| (target[k] - self.start[k]).abs() > self.machine.tolerance_mm) {
+        if (0..3).any(|k| (target[k] - self.regroup_at[k]).abs() > self.machine.tolerance_mm) {
             return Err(format!(
                 "{}this rapid goes to radius {}, z {} mm instead. Post the program again; do not edit the blocks of a tool change",
                 self.regroup_problem(),
@@ -1887,6 +1999,14 @@ impl Decoder {
         }) = self.regroup.take()
         else {
             return Err("no tool change awaits its regroup rapid".into());
+        };
+        // The program starts where the plan does: its first tool stands
+        // there, and the words only say so. Where the T word moves no axis
+        // that place is the words' own (`stand_on_lathe_words`).
+        let target = if std::mem::take(&mut self.first_due) {
+            self.regroup_at
+        } else {
+            target
         };
         self.position = target;
         self.tool_pending = false;
@@ -1917,11 +2037,18 @@ impl Decoder {
             .map(|t| (*t).clone())
             .ok_or("NC tool absent from machine table")?;
         let mut regroup = false;
+        self.first_tool = self.active.is_none();
+        self.first_due = self.first_tool && self.machine.dialect.is_lathe();
         match self.machine.tool_change_position_mode.as_str() {
             "table" => {
                 self.position = active
                     .position_after_mm
-                    .ok_or("the tool table entry has no position_after_mm")?
+                    .ok_or("the tool table entry has no position_after_mm")?;
+                if self.beams.contains(&active.tool) {
+                    self.position = stand_on_words(&self.machine, self.position)?;
+                } else if self.first_tool {
+                    self.stand_where_named()?;
+                }
             }
             "z_home" => {
                 // M6 sends the spindle to machine Z home; XY stays.
@@ -1957,7 +2084,11 @@ impl Decoder {
             // within it of where the old one's was, and nothing more is
             // known until the regroup rapid is read. No offset is read.
             // The first tool starts at the program's declared position.
-            "preserve_carriage" if self.machine.tool_change_tip_within_mm.is_some() => {
+            // The same where the control takes the carriage to a place of
+            // its own first: the bound is then about that place.
+            "preserve_carriage" | "machine_position"
+                if self.machine.tool_change_tip_within_mm.is_some() =>
+            {
                 regroup = self.active.is_some();
             }
             "preserve_carriage" => {
@@ -2017,6 +2148,9 @@ impl Decoder {
                 self.position = edge
                     .position_after_mm
                     .ok_or("the tool table entry has no position_after_mm")?;
+                if self.first_tool {
+                    self.stand_where_named()?;
+                }
             }
             self.active = Some(edge);
         } else if number != f64::from(active.length_register) || !self.tool_pending {

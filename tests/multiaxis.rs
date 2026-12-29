@@ -8,7 +8,7 @@ use camlib::{
     multiaxis::{
         contact::Contact,
         contour::MultiaxisContourOperation,
-        field::{AxisField, Lean, Placer, TILT_ERROR_DEG},
+        field::{AxisField, Blocked, Lean, Placer, TILT_ERROR_DEG},
         finish::{AxisMachine, CutContact, MultiaxisFinishOperation, MultiaxisPlan, Unreachable},
         passes::{ContactCurve, ContactPattern, ContactSeed},
         smooth::{JointLimit, joints},
@@ -613,6 +613,7 @@ fn tilt_in_a_corner(gap: f64, faces: &[f64], b: f64) -> [f64; 2] {
         path_error_mm: 0.005,
         surface_error_mm: 0.,
         clearance_mm: 0.5,
+        groove: None,
     };
     let up = [0., 0., 1.];
     let contact = Contact::new([0.; 3], up, [1., 0., 0.]).unwrap();
@@ -957,6 +958,8 @@ fn an_edge_is_followed_with_the_ball_leaning_over_it() {
             points_mm: vec![[0., 0., 0.], [20., 0., 0.]],
             normals: Some(vec![bisector; 2]),
         }],
+        depth_mm: None,
+        width_error_mm: None,
         axis: AxisField::Fixed { axis },
         avoid_tilt_deg: 0.,
         max_deviation_deg: 0.,
@@ -1059,6 +1062,7 @@ fn avoid_preserves_blocked_reason_when_tilt_limit_cannot_clear() {
         path_error_mm: 0.005,
         surface_error_mm: 0.,
         clearance_mm: 0.5,
+        groove: None,
     };
     let contact = Contact::new([0., 0., 0.], [0., 0., 1.], [0., 1., 0.]).unwrap();
     let base = [0., 0., 1.];
@@ -1069,4 +1073,763 @@ fn avoid_preserves_blocked_reason_when_tilt_limit_cannot_clear() {
         .unwrap_err();
     assert_eq!(limited, expected);
     assert!(!placer.clear(([0., 0., 0.], base), ([0., 0., 0.], base), &NEVER).unwrap());
+}
+
+/// The middle line of a half-round trough at `u` from 0 to 1: a point of it,
+/// the way out of the part there and the way along it.
+type Line = fn(f64) -> [Vec3; 3];
+fn straight_line(u: f64) -> [Vec3; 3] {
+    [[20. * u, 0., 0.], [0., 0., 1.], [1., 0., 0.]]
+}
+/// A level ring of radius 20.
+fn ring_line(u: f64) -> [Vec3; 3] {
+    let (s, c) = (u % 1. * std::f64::consts::TAU).sin_cos();
+    [[20. * c, 20. * s, 0.], [0., 0., 1.], [-s, c, 0.]]
+}
+/// Over a dome of radius 40.
+fn dome_line(u: f64) -> [Vec3; 3] {
+    let (s, c) = (0.4 * (u - 0.5)).sin_cos();
+    [[40. * s, 0., 40. * c], [s, 0., c], [c, 0., -s]]
+}
+/// The trough of radius `r` round a line at `turn` from its bottom (positive
+/// to the left of the way along), and the normal there.
+fn in_trough([middle, out, ahead]: [Vec3; 3], r: f64, turn: f64) -> (Vec3, Vec3) {
+    let (s, c) = turn.sin_cos();
+    let normal = step(out.map(|v| c * v), cross(out, ahead), -s);
+    (step(middle, normal, -r), normal)
+}
+/// The trough's mesh, `n` cells along it and `m` round it from wall top to
+/// wall top, with how far its facets are from it: `off` gives a point's distance
+/// from the line. And the curve down its bottom with the trough's own normals.
+fn trough(
+    line: Line,
+    off: fn(Vec3) -> f64,
+    r: f64,
+    n: usize,
+    m: usize,
+) -> (SurfaceMesh, ContactCurve) {
+    let at = |i: usize, j: usize| {
+        let turn = std::f64::consts::PI * (j as f64 / m as f64 - 0.5);
+        in_trough(line(i as f64 / n as f64), r, turn).0
+    };
+    let mut triangles = vec![];
+    for i in 0..n {
+        for j in 0..m {
+            let [a, b, c, d] = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
+            triangles.extend([[a, b, c], [a, c, d]]);
+        }
+    }
+    let mut error = 0f64;
+    for [a, b, c] in &triangles {
+        for i in 0..=8 {
+            for j in 0..=8 - i {
+                let p = step(*a, step(*b, *a, -1.), i as f64 / 8.);
+                let p = step(p, step(*c, *a, -1.), j as f64 / 8.);
+                error = error.max((off(p) - r).abs());
+            }
+        }
+    }
+    let (points_mm, normals) = (0..=n)
+        .map(|i| in_trough(line(i as f64 / n as f64), r, 0.))
+        .unzip();
+    let curve = ContactCurve {
+        points_mm,
+        normals: Some(normals),
+    };
+    (mesh(triangles, 1.02 * error), curve)
+}
+/// By name: its line, how far a point is from that, and how many places its
+/// facets are divided at along it.
+type Trough = (&'static str, Line, fn(Vec3) -> f64, usize);
+/// Troughs of radius 3: straight, round in a ring, and over a dome.
+fn troughs() -> [Trough; 3] {
+    [
+        ("straight", straight_line, |p| p[1].hypot(p[2]), 20),
+        ("round", ring_line, |p| (p[0].hypot(p[1]) - 20.).hypot(p[2]), 240),
+        ("dome", dome_line, |p| (p[0].hypot(p[2]) - 40.).hypot(p[1]), 40),
+    ]
+}
+fn down_the_trough(surface: SurfaceMesh, curve: ContactCurve) -> MultiaxisContourOperation {
+    let mut op = groove(surface, vec![], 0., 0.);
+    (op.depth_mm, op.width_error_mm) = (None, None);
+    op.curves = vec![curve];
+    op.path_error_mm = 0.01;
+    op
+}
+
+#[test]
+fn a_half_round_groove_is_cut_whole_by_a_ball_of_its_own_radius() {
+    let r = 3.;
+    for (name, line, off, n) in troughs() {
+        let (surface, curve) = trough(line, off, r, n, 36);
+        let error = surface.surface_error_mm;
+        assert!((0.002..0.006).contains(&error), "{name}: {error}");
+        let op = down_the_trough(surface, curve);
+        let most = op.path_error_mm + error;
+        let stock = block([-24., -24., -4.], [24., 24., 41.]);
+        let run = cut_groove(op.clone(), &ball(), &stock);
+        assert_eq!(run.report["unreached"], 0, "{name}");
+        assert_eq!(run.report["cuts"], 1, "{name}");
+
+        // Against the trough's own equation: the ball's centre stays on its
+        // line, and every place of its wall, up to the top of both sides, has
+        // been touched and not cut into.
+        let poses = every_place(&run);
+        let centres: Vec<Vec3> = poses.iter().map(|(tip, a)| step(*tip, *a, r)).collect();
+        let astray = centres.iter().map(|c| off(*c)).fold(0f64, f64::max);
+        let [mut deepest, mut left] = [0f64; 2];
+        for i in 1..60 {
+            for j in 0..=36 {
+                let turn = (5. * j as f64 - 90.).to_radians();
+                let (x, _) = in_trough(line(i as f64 / 60.), r, turn);
+                let gap = centres
+                    .iter()
+                    .map(|c| size(step(*c, x, -1.)) - r)
+                    .fold(f64::INFINITY, f64::min);
+                (deepest, left) = (deepest.max(-gap), left.max(gap));
+            }
+        }
+        println!(
+            "{name}: mesh error {error:.5}, lift {}, centre off its line {astray:.5}, cut into the wall {deepest:.5}, left on it {left:.5}, {} moves",
+            run.report["max_lift_mm"],
+            cuts(&run).count()
+        );
+        // The places are 0.05 mm apart, which leaves 0.0001 itself.
+        assert!(astray <= most, "{name}: {astray}");
+        assert!(deepest <= most && left <= most + 2e-4, "{name}: {deepest} {left}");
+        // It stands on the bottom: the walls do not push it up.
+        assert!(run.report["max_lift_mm"].as_f64().unwrap() < 1e-9, "{name}");
+
+        // A ball 0.02 mm larger, on the bottom, is 0.02 mm in both walls at
+        // their top.
+        let large = tool(CutterShape::Ball, 2. * (r + 0.02), 12., 6.);
+        let said = no_groove(op, &large, &stock);
+        println!("{name}: {said}");
+        let deep: f64 = said
+            .split("would cut ")
+            .nth(1)
+            .and_then(|s| s.split(' ').next())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| panic!("{name}: {said}"));
+        assert!((0.02 - 5e-5..=0.02 + most).contains(&deep), "{name}: {deep}");
+    }
+}
+
+fn placer(tool: ToolAssembly, part: &SurfaceMesh, allowance_mm: f64) -> Placer {
+    Placer {
+        tool: tool.prepare().unwrap(),
+        part: ObliqueSurface::new(part, &NEVER).unwrap(),
+        machine: None,
+        allowance_mm,
+        path_error_mm: 0.01,
+        surface_error_mm: part.surface_error_mm,
+        clearance_mm: 0.5,
+        groove: None,
+    }
+}
+
+#[test]
+fn how_deep_a_cutter_is_counts_square_to_the_wall_however_steep() {
+    // The ball stands 3 mm over a level floor, and a wall that rises at
+    // `slope` degrees is `deep` in it, square to the wall. The mesh may be
+    // 0.003 off and the path 0.01: up to 0.0055 may be the facets.
+    let up = [0., 0., 1.];
+    let set = |slope: f64, deep: f64| {
+        let (s, c) = slope.to_radians().sin_cos();
+        let touched = [s * (3. - deep), 0., 3. - c * (3. - deep)];
+        let at = |along: f64, y: f64| step([touched[0], y, touched[2]], [c, 0., s], along);
+        let [a, b, e, d] = [at(-1., -5.), at(5., -5.), at(5., 5.), at(-1., 5.)];
+        let mut part = plate(9., [-9., 9.]).triangles.as_ref().clone();
+        part.extend([[a, b, e], [a, e, d]]);
+        let contact = Contact::new([0.; 3], up, [0., 1., 0.]).unwrap();
+        placer(ball(), &mesh(part, 0.003), 0.).place(&contact, up, &NEVER).unwrap()
+    };
+    for slope in [30., 60., 85., 90.] {
+        // Along the axis 0.002 is 0.023 at 85 degrees and 0.11 at 90.
+        let stands = set(slope, 0.002).unwrap_or_else(|why| panic!("{slope}: {why}"));
+        println!("{slope} degrees, 0.002 deep: raised {:.5}", stands.lift_mm);
+        assert!(stands.lift_mm <= 0.013, "{slope}: {}", stands.lift_mm);
+        if slope == 90. {
+            assert_eq!(stands.lift_mm, 0.);
+        }
+        // A real cut is one on every slope.
+        for deep in [0.02, 0.5] {
+            match set(slope, deep) {
+                Err(Blocked::Gouge(found)) => {
+                    assert!((found - deep).abs() < 1e-5, "{slope}: {found}");
+                }
+                other => panic!("{slope}, {deep}: {other:?}"),
+            }
+        }
+    }
+    // On a wall straight up no lift makes room, and 0.008 is no facet.
+    let Err(Blocked::Gouge(found)) = set(90., 0.008) else {
+        panic!("0.008 mm into an upright wall");
+    };
+    assert!((found - 0.008).abs() < 1e-5, "{found}");
+
+    // The level bottom itself, for a contact that is under it.
+    let level = placer(ball(), &mesh(plate(9., [-9., 9.]).triangles.to_vec(), 0.003), 0.);
+    let under = |z: f64| {
+        let contact = Contact::new([0., 0., -z], up, [0., 1., 0.]).unwrap();
+        level.place(&contact, up, &NEVER).unwrap()
+    };
+    assert!((under(0.002).unwrap().lift_mm - 0.002).abs() < 1e-9);
+    let Err(Blocked::Gouge(found)) = under(0.02) else {
+        panic!("0.02 mm into a level bottom");
+    };
+    assert!((found - 0.02).abs() < 1e-5, "{found}");
+}
+
+#[test]
+fn stock_to_leave_and_a_coarse_mesh_count_in_a_half_round_groove() {
+    let up = [0., 0., 1.];
+    let off = |p: Vec3| p[1].hypot(p[2]);
+    let contact = Contact::new([10., 0., -3.], up, [1., 0., 0.]).unwrap();
+    let set = |radius: f64, m: usize, allowance: f64| {
+        let (surface, _) = trough(straight_line, off, 3., 20, m);
+        let tool = tool(CutterShape::Ball, 2. * radius, 12., 5.);
+        placer(tool, &surface, allowance).place(&contact, up, &NEVER).unwrap()
+    };
+    // 0.1 mm left all round is a ball of 2.9; one of 2.92 leaves 0.08 on the
+    // walls, though it cuts none of the part.
+    let placed = set(2.9, 36, 0.1).unwrap();
+    assert!((placed.tip[2] + 2.9).abs() < 1e-9, "{placed:?}");
+    let Err(Blocked::Gouge(deep)) = set(2.92, 36, 0.1) else {
+        panic!("a ball too large for what it leaves");
+    };
+    assert!((0.02 - 1e-6..0.024).contains(&deep), "{deep}");
+    // Twelve facets round the groove are 0.026 mm off it: whether that is the
+    // part or its mesh cannot be told, and it is the mesh that is named.
+    match set(3., 12, 0.) {
+        Err(Blocked::Unproven(why)) => assert!(why.contains("finer mesh"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A V-bit: `angle` degrees at its point, 6 mm wide.
+fn point(angle: f64, tip: f64) -> ToolAssembly {
+    let half = (angle / 2.).to_radians();
+    let shape = CutterShape::Chamfer {
+        included_angle_rad: 2. * half,
+        tip_diameter_mm: tip,
+    };
+    tool(shape, 6., (3. - tip / 2.) / half.tan() + 1., 6.)
+}
+fn groove(
+    surface: SurfaceMesh,
+    points_mm: Vec<Vec3>,
+    depth: f64,
+    width_error: f64,
+) -> MultiaxisContourOperation {
+    MultiaxisContourOperation {
+        id: "groove".into(),
+        tool: "tool".into(),
+        surface,
+        part: None,
+        curves: vec![ContactCurve {
+            points_mm,
+            normals: None,
+        }],
+        depth_mm: Some(depth),
+        width_error_mm: Some(width_error),
+        axis: lead(0., 0.),
+        avoid_tilt_deg: 0.,
+        max_deviation_deg: 0.,
+        max_turn_deg_mm: None,
+        machine: None,
+        unreachable: Unreachable::Refuse,
+        rest_threshold_mm: None,
+        link_within_mm: None,
+        reverse: false,
+        stock_to_leave_mm: 0.,
+        path_error_mm: 0.005,
+        clearance_mm: 0.5,
+        retract_mm: 1.,
+        clearance_z_mm: 60.,
+        feed_mm_min: 600.,
+        plunge_mm_min: 200.,
+        tolerance_mm: 1e-5,
+        spindle_rpm: 20000.,
+        work_offset: 1,
+        tool_number: 1,
+        length_register: 1,
+        coolant: Coolant::Off,
+    }
+}
+fn cut_groove(op: MultiaxisContourOperation, tool: &ToolAssembly, stock: &Stock) -> Run {
+    let plan = op
+        .plan(tool, stock.spec(), Some(stock), START, 1, &NEVER)
+        .unwrap();
+    drain(plan, stock)
+}
+#[track_caller]
+fn no_groove(op: MultiaxisContourOperation, tool: &ToolAssembly, stock: &Stock) -> String {
+    op.plan(tool, stock.spec(), Some(stock), START, 1, &NEVER)
+        .err()
+        .expect("the groove should be refused")
+}
+/// Whether a V-bit of half angle `half` (radians) and tip radius `flat`,
+/// written out here, holds a point at one of these places.
+fn cut_away(p: Vec3, poses: &[(Vec3, Vec3)], half: f64, flat: f64) -> bool {
+    poses.iter().any(|(tip, axis)| {
+        let d = step(p, *tip, -1.);
+        let h = dot(d, *axis);
+        h >= 0. && size(step(d, *axis, -h)) <= flat + h * half.tan()
+    })
+}
+/// How far from a point the surface is cut away: `at(s)` is the surface `s`
+/// to one side of it.
+fn edge(poses: &[(Vec3, Vec3)], half: f64, flat: f64, at: impl Fn(f64) -> Vec3) -> f64 {
+    let mut s = 0.;
+    while s < 2. && cut_away(at(s), poses, half, flat) {
+        s += 0.001;
+    }
+    // Nothing is cut again farther out.
+    let mut on = s + 0.02;
+    while on < 2. {
+        assert!(!cut_away(at(on), poses, half, flat), "cut at {on}, edge {s}");
+        on += 0.02;
+    }
+    s
+}
+fn flat_face() -> SurfaceMesh {
+    plate(20., [-5., 5.])
+}
+
+#[test]
+fn a_groove_in_a_flat_face_is_as_deep_and_wide_as_its_point_makes_it() {
+    // 90 degrees, 0.4 deep: 0.8 wide. A flat of 0.2 adds that much.
+    let stock = block([-10., -5., -5.], [10., 5., 0.]);
+    for (tip, width) in [(0., 0.8), (0.2, 1.)] {
+        let line = vec![[-8., 0., 0.], [8., 0., 0.]];
+        let bit = point(90., tip);
+        let run = cut_groove(groove(flat_face(), line, 0.4, 0.05), &bit, &stock);
+        assert_travel(&run, &bit, &stock);
+        assert_eq!(cuts(&run).count(), 1);
+        for ((at, axis), x) in places(cuts(&run).next().unwrap(), 1).into_iter().zip([-8., 8.]) {
+            assert!(size(step(at, [x, 0., -0.4], -1.)) < 1e-9, "{at:?}");
+            assert!(degrees_between(axis, [0., 0., 1.]) < 1e-9);
+        }
+        let found = &run.report["groove"];
+        for k in 0..2 {
+            assert!((found["width_mm"][k].as_f64().unwrap() - width).abs() < 1e-9, "{found}");
+        }
+        assert!(found["depth_off_mm"].as_f64().unwrap() < 1e-9);
+        assert!(found["edge_off_mm"].as_f64().unwrap() < 1e-9);
+        // The plunge goes down the tool's axis into the groove at its feed.
+        let plunge = run.motions.iter().find(|m| m.kind == MoveKind::Plunge).unwrap();
+        assert_eq!(plunge.feed_mm_min, Some(200.));
+        assert!(size(step(plunge.curve.end(), [-8., 0., -0.4], -1.)) < 1e-9);
+    }
+}
+
+#[test]
+fn a_groove_over_a_dome_keeps_its_depth_and_width_square_to_it() {
+    // Sphere 20, 60 degrees, 0.4 deep, along the sphere's cut by the plane
+    // y = 0.1 z: the tip runs 19.6 from the centre with the axis through it.
+    let (rho, depth, half) = (20., 0.4, 30f64.to_radians());
+    let surface = cap(rho, 36, 0.4);
+    let slack = surface.surface_error_mm + 0.005;
+    let on = |a: f64| unit([a.sin(), 0.1 * a.cos(), a.cos()]).map(|v| v * rho);
+    let line: Vec<Vec3> = (0..=60).map(|k| on(-0.3 + 0.01 * k as f64)).collect();
+    let stock = block([-9., -9., 15.], [9., 9., 20.5]);
+    let bit = point(60., 0.);
+    let run = cut_groove(groove(surface, line, depth, 0.03), &bit, &stock);
+    assert_travel(&run, &bit, &stock);
+    let poses = every_place(&run);
+    for (tip, axis) in &poses {
+        assert!((size(*tip) - (rho - depth)).abs() <= slack, "{}", size(*tip));
+        assert!(degrees_between(*axis, *tip) < 1., "{}", degrees_between(*axis, *tip));
+    }
+    // A cone of 30 degrees from 19.6 meets the sphere of 20 where
+    // x = (z - 19.6) tan 30 and x^2 + z^2 = 400: 0.2302 from the middle.
+    let (t, d) = (half.tan(), rho - depth);
+    let z = (t * t * d + (rho * rho * (1. + t * t) - t * t * d * d).sqrt()) / (1. + t * t);
+    let exact = rho * ((z - d) * t / rho).asin();
+    assert!((exact - 0.2302).abs() < 1e-4, "{exact}");
+    for k in -4..=4 {
+        let a = 0.05 * k as f64;
+        let p = on(a);
+        let along = unit(step(on(a + 1e-4), on(a - 1e-4), -1.));
+        let left = cross(unit(p), along);
+        for side in [1., -1.] {
+            let found = edge(&poses, half, 0., |s| {
+                let (sin, cos) = (s / rho).sin_cos();
+                step(p.map(|v| v * cos), left, side * rho * sin)
+            });
+            // The mesh's and the path's error widen it by tan 30 of theirs,
+            // and shift it by the path's.
+            assert!((found - exact).abs() < 0.012, "{found} at {a}, not {exact}");
+        }
+    }
+    let found = &run.report["groove"];
+    assert!(found["depth_off_mm"].as_f64().unwrap() <= slack);
+    assert!((found["width_mm"][0].as_f64().unwrap() - 0.8 * t).abs() < 1e-9);
+}
+
+/// The side of a bar of radius `r` about Y, or of a trough of it, its top or
+/// its floor at z = 0.
+fn round_face(r: f64, sign: f64) -> SurfaceMesh {
+    // Cells of 0.05 across: a facet's middle is 0.05^2 / 8 r off.
+    let at = |x: f64, y: f64| {
+        let a = x / r;
+        [r * a.sin(), 4. * y, sign * r * (a.cos() - 1.)]
+    };
+    patch(80, 2., 1.5 * 0.05 * 0.05 / (8. * r), at)
+}
+
+#[test]
+fn a_face_that_bends_across_the_groove_counts_against_its_width() {
+    // 90 degrees, 0.5 deep in a bar of radius 5: the cone from (0, 4.5) meets
+    // the circle at x = z - 4.5, x^2 + z^2 = 25: x = 0.4772, 0.0228 nearer
+    // than in a flat face. In a trough z = 5 - sqrt(25 - x^2) and
+    // x = z + 0.5: 0.0280 farther.
+    let stock = block([-2., -8., -5.], [2., 8., 1.]);
+    let bit = point(90., 0.);
+    let line = vec![[0., -7., 0.], [0., 7., 0.]];
+    let on = |sign: f64| {
+        move |x: f64| {
+            let a = x / 5.;
+            [5. * a.sin(), 0., sign * 5. * (a.cos() - 1.)]
+        }
+    };
+    for (sign, off, said) in [(1., -0.0228, "nearer"), (-1., 0.028, "farther")] {
+        let tight = groove(round_face(5., sign), line.clone(), 0.5, 0.02);
+        let e = no_groove(tight, &bit, &stock);
+        assert!(e.contains("bends across the groove") && e.contains(said), "{e}");
+        assert!(e.contains("width_error_mm of at least"), "{e}");
+        let wide = groove(round_face(5., sign), line.clone(), 0.5, 0.05);
+        let run = cut_groove(wide, &bit, &stock);
+        let told = run.report["groove"]["edge_off_mm"].as_f64().unwrap();
+        assert!((told - f64::abs(off)).abs() < 1e-3, "{told}");
+        let poses = every_place(&run);
+        for side in [1., -1.] {
+            let s = edge(&poses, 45f64.to_radians(), 0., |s| on(sign)(side * s));
+            let x = 5. * (s / 5.).sin();
+            assert!((x - (0.5 + off)).abs() < 0.003, "{x} for {sign}");
+        }
+    }
+}
+
+#[test]
+fn a_leaning_point_leaves_the_groove_the_report_says() {
+    // Leading by 15 degrees and tilting 10 to the left, with a small flat:
+    // the left flank lies flatter, so the groove is wider there.
+    let stock = block([-10., -5., -5.], [10., 5., 0.]);
+    let bit = point(60., 0.1);
+    let mut op = groove(flat_face(), vec![[-8., 0., 0.], [8., 0., 0.]], 0.5, 0.04);
+    op.axis = lead(15., 10.);
+    let run = cut_groove(op, &bit, &stock);
+    let poses = every_place(&run);
+    let half = 30f64.to_radians();
+    // The lowest point of the tool is its flat's edge, at the depth.
+    for (tip, axis) in &poses {
+        let lean = degrees_between(*axis, [0., 0., 1.]).to_radians();
+        assert!((lean.cos() - 15f64.to_radians().cos() * 10f64.to_radians().cos()).abs() < 1e-9);
+        assert!((tip[2] - 0.05 * lean.sin() + 0.5).abs() < 1e-9, "{tip:?}");
+    }
+    let [left, right] = [1., -1.].map(|side| edge(&poses, half, 0.05, |s| [0., side * s, 0.]));
+    assert!(left > right + 0.1, "{left} {right}");
+    let told = run.report["groove"]["width_mm"][0].as_f64().unwrap();
+    assert!((left + right - told).abs() < 0.004, "{left} + {right}, not {told}");
+}
+
+#[test]
+fn a_groove_that_winds_round_a_bar_keeps_both_its_edges() {
+    // 45 degrees round a bar of radius 5: the normal turns about the curve by
+    // 1/10 rad a mm, so the point goes from one side of a straight move to
+    // the other. With 60 degrees and 0.4 deep each edge is 0.2309 off in a
+    // flat face; the bar bends by 1/10 across the curve, which brings it
+    // 0.2309^2 tan 30 / 20 = 0.0015 nearer.
+    let on = |u: f64, v: f64| {
+        let a = u / 5.;
+        [5. * a.sin(), v, 5. * (a.cos() - 1.)]
+    };
+    let line: Vec<Vec3> = (0..=60)
+        .map(|k| on(-1.5 + 0.05 * k as f64, -1.5 + 0.05 * k as f64))
+        .collect();
+    let stock = block([-2., -8., -5.], [2., 8., 1.]);
+    let bit = point(60., 0.);
+    let run = cut_groove(groove(round_face(5., 1.), line, 0.4, 0.03), &bit, &stock);
+    let poses = every_place(&run);
+    let half = 30f64.to_radians();
+    for k in -8..=8 {
+        let at = 0.15 * k as f64;
+        for side in [1., -1.] {
+            let found = edge(&poses, half, 0., |s| {
+                let aside = side * s * std::f64::consts::FRAC_1_SQRT_2;
+                on(at + aside, at - aside)
+            });
+            // The path's error moves it by itself and by tan 30 of it, the
+            // steps between the places and along the surface by 0.002.
+            assert!((found - 0.2294).abs() < 0.012, "{found} at {at}");
+        }
+    }
+}
+
+#[test]
+fn a_groove_goes_round_a_corner_as_wide_as_before_it() {
+    // Leading or not, 60 degrees and 0.4 deep: 0.4 cot(t) to either side,
+    // cos t = sin 30 / cos(lead).
+    let stock = block([-10., -5., -5.], [10., 5., 0.]);
+    let bit = point(60., 0.);
+    let half = 30f64.to_radians();
+    for (leading, wide) in [(0., 0.230_94), (15., 0.241_99)] {
+        let corner = vec![[-5., 0., 0.], [0., 0., 0.], [0., 4., 0.]];
+        let mut op = groove(flat_face(), corner, 0.4, 0.05);
+        op.axis = lead(leading, 0.);
+        let run = cut_groove(op, &bit, &stock);
+        assert_eq!(run.report["unreached"], 0);
+        assert_eq!(run.report["cuts"], 1);
+        let poses = every_place(&run);
+        for side in [1., -1.] {
+            let first = edge(&poses, half, 0., |s| [-2.5, side * s, 0.]);
+            let second = edge(&poses, half, 0., |s| [side * s, 2., 0.]);
+            for found in [first, second] {
+                assert!((found - wide).abs() < 0.003, "{found}, not {wide}");
+            }
+        }
+        // Turning toward +Y at the corner cuts nothing beyond the outer edge.
+        for k in 0..=20 {
+            let p = [-0.5 + 0.025 * k as f64, -0.3, 0.];
+            assert!(!cut_away(p, &poses, half, 0.), "{p:?}");
+        }
+    }
+}
+
+#[test]
+fn a_groove_cuts_the_surface_and_nothing_else_of_the_part() {
+    let stock = block([-10., -5., -5.], [10., 5., 5.]);
+    let bit = point(90., 0.);
+    let line = vec![[-8., 0., 0.], [8., 0., 0.]];
+    let quad = |a: Vec3, b: Vec3, c: Vec3, d: Vec3| [[a, b, c], [a, c, d]];
+    let wall = |y: f64| quad([10., y, 0.], [-10., y, 0.], [-10., y, 5.], [10., y, 5.]);
+    let beside = |y: f64| {
+        let mut op = groove(flat_face(), line.clone(), 0.4, 0.05);
+        op.part = Some(mesh(wall(y).to_vec(), 0.));
+        op
+    };
+    // Inside the groove, and where the cone above it, 2.4 wide 2 mm up, is.
+    for y in [0.3, 2.] {
+        let e = no_groove(beside(y), &bit, &stock);
+        assert!(e.contains("into the part beside the groove"), "{y}: {e}");
+    }
+    // Clear of the 6 mm cutter by 0.2, and its shank keeps 0.5.
+    let e = no_groove(beside(3.2), &bit, &stock);
+    assert!(e.contains("nearer than its clearance"), "{e}");
+    cut_groove(beside(3.6), &bit, &stock);
+
+    // A sheet of 0.2 under a groove of 0.4: its far side is no surface.
+    let mut thin = groove(flat_face(), line.clone(), 0.4, 0.05);
+    let under = quad(
+        [-10., -5., -0.2],
+        [-10., 5., -0.2],
+        [10., 5., -0.2],
+        [10., -5., -0.2],
+    );
+    thin.part = Some(mesh(under.to_vec(), 0.));
+    let e = no_groove(thin, &bit, &stock);
+    assert!(e.contains("into the part beside the groove"), "{e}");
+
+    // The edge of a wedge, 45 degrees between the surface and the face under
+    // it: 0.35 from the edge that face is 0.35 deep. A slender point, 0.2309
+    // to either side, comes out through it with the edge still standing. A
+    // blunt one opens the edge itself, 0.4767 to either side.
+    let edge_of = |bit: &ToolAssembly| {
+        let mut op = groove(plate(20., [-5., 0.35]), line.clone(), 0.4, 0.05);
+        let under = quad(
+            [-20., -4.65, -5.],
+            [-20., 0.35, 0.],
+            [20., 0.35, 0.],
+            [20., -4.65, -5.],
+        );
+        op.part = Some(mesh(under.to_vec(), 0.));
+        op.plan(bit, stock.spec(), Some(&stock), START, 1, &NEVER)
+    };
+    let e = edge_of(&point(60., 0.))
+        .err()
+        .expect("the wedge is thinner than the groove is deep");
+    assert!(e.contains("into the part beside the groove"), "{e}");
+    let blunt = point(100., 0.);
+    let run = drain(edge_of(&blunt).unwrap(), &stock);
+    assert_eq!(cuts(&run).count(), 1);
+
+    // Out at both ends of the part, through its upright sides.
+    let across = vec![[-10., 0., 0.], [10., 0., 0.]];
+    let mut out = groove(plate(10., [-5., 5.]), across, 0.4, 0.05);
+    let mut sides = vec![];
+    for (x, y) in [(10., 5.), (-10., -5.)] {
+        sides.extend(quad([x, -y, -5.], [x, y, -5.], [x, y, 0.], [x, -y, 0.]));
+    }
+    out.part = Some(mesh(sides, 0.));
+    let run = cut_groove(out, &bit, &stock);
+    assert_eq!(cuts(&run).count(), 1);
+}
+
+/// The two ends of a bar whose top is 20 long and `z = 0`, leaning under it:
+/// `back` in for each mm down, 5 mm down.
+fn leaning_ends(back: f64) -> Vec<[Vec3; 3]> {
+    let mut ends = vec![];
+    for x in [10., -10.] {
+        // Counterclockwise from outside: from below, beyond the end.
+        let (y, low) = (5. * f64::signum(x), x - 5. * back * f64::signum(x));
+        let [a, b, c, d] = [[low, -y, -5.], [low, y, -5.], [x, y, 0.], [x, -y, 0.]];
+        ends.extend([[a, b, c], [a, c, d]]);
+    }
+    ends
+}
+
+#[test]
+fn a_groove_runs_out_over_a_side_that_leans_under_farther_than_its_point() {
+    // 60 degrees, 0.4 deep, out at both ends over sides that lean 45 degrees
+    // under: the point is through them 0.4 before the edge.
+    let stock = block([-10., -5., -5.], [10., 5., 0.]);
+    let bit = point(60., 0.);
+    let half = 30f64.to_radians();
+    let op = |line: Vec<Vec3>, side: Vec<[Vec3; 3]>| {
+        let mut op = groove(plate(10., [-5., 5.]), line, 0.4, 0.05);
+        op.part = Some(mesh(side, 0.));
+        op
+    };
+    let out = |x: f64| vec![[-10., 0., 0.], [x, 0., 0.]];
+    for leading in [0., 10., -10.] {
+        let mut led = op(out(10.), leaning_ends(1.));
+        led.axis = lead(leading, 0.);
+        let run = cut_groove(led, &bit, &stock);
+        assert_eq!((cuts(&run).count(), &run.report["unreached"]), (1, &0.into()));
+        // The opening in each side is the groove's own section: at every
+        // height all of it is gone but for the width's error, nothing beside
+        // it is, and so none of the edge is left over what is open.
+        let poses = every_place(&run);
+        let wide = run.report["groove"]["width_mm"][0].as_f64().unwrap() / 2.;
+        for end in [1., -1.] {
+            for k in 0..=40 {
+                let z = -0.01 * f64::from(k);
+                let there = wide * (1. + z / 0.4);
+                for j in 0..=60 {
+                    let y = 0.005 * f64::from(j);
+                    for side in [1., -1.] {
+                        let p = [end * (10. + z), side * y, z];
+                        let gone = cut_away(p, &poses, half, 0.);
+                        if y < there - 0.05 {
+                            assert!(gone, "{leading}: {p:?} stands");
+                        } else if y > there + 0.003 {
+                            assert!(!gone, "{leading}: {p:?} is cut");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // The same out of a bend of radius 30 that comes to the edge square, in
+    // short moves: the side is come through by several of them.
+    let bend = (0..=50).map(|k| {
+        let x = 0.2 * f64::from(k) - 10.;
+        [10. + x, 30. - (900. - x * x).sqrt(), 0.]
+    });
+    let run = cut_groove(op(bend.collect(), leaning_ends(1.)), &bit, &stock);
+    assert!(cuts(&run).count() > 5);
+    let poses = every_place(&run);
+    for k in 0..=40 {
+        let z = -0.01 * f64::from(k);
+        let there = (0.4 + z) * half.tan();
+        for y in (-60..=60).map(|j| 0.005 * f64::from(j)) {
+            let gone = cut_away([10. + z, y, z], &poses, half, 0.);
+            if y.abs() < there - 0.05 {
+                assert!(gone, "{y} at {z} stands");
+            } else if y.abs() > there + 0.015 {
+                assert!(!gone, "{y} at {z} is cut");
+            }
+        }
+    }
+
+    // As far from the edge as the point is through nothing.
+    cut_groove(op(out(9.), leaning_ends(1.)), &bit, &stock);
+
+    // Short of the edge it would leave it standing over the hole.
+    // (From 9.77 on the middle of the edge goes, and its corners stand.)
+    for x in [9.6, 9.75, 9.85] {
+        let e = no_groove(op(out(x), leaning_ends(1.)), &bit, &stock);
+        assert!(e.contains("with the edge over that place left standing"), "{x}: {e}");
+        // Left out, the groove ends before the side is come through.
+        let line = (0..=80).map(|k| [-4. + (x + 4.) * f64::from(k) / 80., 0., 0.]);
+        let mut some = op(line.collect(), leaning_ends(1.));
+        some.unreachable = Unreachable::Leave;
+        let run = cut_groove(some, &bit, &stock);
+        assert!(run.report["unreached"].as_u64().unwrap() > 0);
+        let poses = every_place(&run);
+        let far = poses.iter().map(|(tip, _)| tip[0]).fold(-4., f64::max);
+        assert!(far > 0., "cut only to {far} of {x}");
+        for k in 0..=40 {
+            let z = -0.01 * f64::from(k);
+            assert!(!cut_away([10. + z, 0., z], &poses, half, 0.), "{x}: {z}");
+        }
+    }
+    // Askew to it one corner of the groove would stand.
+    let askew = vec![[0., -4., 0.], [10., 4., 0.]];
+    let e = no_groove(op(askew, leaning_ends(1.)), &bit, &stock);
+    assert!(e.contains("left standing"), "{e}");
+    // A side all but lying down is the far side of a thin part.
+    let e = no_groove(op(out(10.), leaning_ends(2.)), &bit, &stock);
+    assert!(e.contains("into the part beside the groove") && !e.contains("standing"), "{e}");
+
+    // What stands under the side is not the groove's: a web that comes up to
+    // it 0.3 deep, where the point is 0.4.
+    let mut web = leaning_ends(1.);
+    for (x, y) in [(9.7, 1.), (9.6, -1.)] {
+        let top = x - 10.;
+        web.extend([
+            [[x, -y, -5.], [x, y, -5.], [x, y, top]],
+            [[x, -y, -5.], [x, y, top], [x, -y, top]],
+        ]);
+    }
+    let e = no_groove(op(out(10.), web), &bit, &stock);
+    assert!(e.contains("into the part beside the groove") && !e.contains("standing"), "{e}");
+}
+
+#[test]
+fn what_makes_no_groove_is_refused_by_name() {
+    let stock = block([-10., -5., -5.], [10., 5., 0.]);
+    let line = vec![[-8., 0., 0.], [8., 0., 0.]];
+    let op = || groove(flat_face(), line.clone(), 0.4, 0.05);
+    let bit = point(90., 0.);
+    let changed = |change: &dyn Fn(&mut MultiaxisContourOperation)| {
+        let mut op = op();
+        change(&mut op);
+        no_groove(op, &bit, &stock)
+    };
+    for (e, said) in [
+        (changed(&|op| op.width_error_mm = None), "needs width_error_mm"),
+        (changed(&|op| op.depth_mm = None), "give its depth_mm"),
+        // Not under the surface at all, or deeper than the cone is high.
+        (changed(&|op| op.depth_mm = Some(0.005)), "must be more than path_error_mm"),
+        (changed(&|op| op.depth_mm = Some(2.99)), "as deep as the cutter's point reaches"),
+        // An error as wide as the groove says nothing of it.
+        (changed(&|op| op.width_error_mm = Some(0.4)), "less than half the groove's width"),
+        (changed(&|op| op.stock_to_leave_mm = 0.1), "no stock_to_leave_mm"),
+        (changed(&|op| op.rest_threshold_mm = Some(0.1)), "no rest_threshold_mm"),
+        (changed(&|op| op.link_within_mm = Some(1.)), "no link_within_mm"),
+        (
+            changed(&|op| op.curves[0].normals = Some(vec![[0., 0., 1.]; 2])),
+            "no normals of their own",
+        ),
+        // Half the point is 45 degrees: at 44 its side all but lies down.
+        (changed(&|op| op.axis = lead(44., 0.)), "would lie on the surface"),
+        (no_groove(op(), &ball(), &stock), "with a pointed cutter"),
+    ] {
+        assert!(e.contains(said), "{said}: {e}");
+    }
+    // A slender point leaning across by more than half its angle.
+    let mut leaning = op();
+    leaning.axis = lead(0., 20.);
+    let e = no_groove(leaning, &point(30., 0.), &stock);
+    assert!(e.contains("would lean under the surface"), "{e}");
+
+    // Without a depth a point is set on nothing, and the refusal says what
+    // to do.
+    let mut on_it = op();
+    (on_it.depth_mm, on_it.width_error_mm) = (None, None);
+    let e = no_groove(on_it, &bit, &stock);
+    assert!(e.contains("MultiaxisContour with depth_mm"), "{e}");
 }

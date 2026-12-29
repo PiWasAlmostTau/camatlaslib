@@ -50,6 +50,8 @@ use crate::{
 use robust::{Coord, orient2d};
 use std::sync::OnceLock;
 
+pub(crate) mod opening;
+
 /// The most facets in a leaf of the index.
 const LEAF: usize = 4;
 /// A traversal holds at most one waiting node a level, and the index halves
@@ -174,6 +176,16 @@ pub enum PoseClearance {
     Gouge { at: f64, depth_mm: f64, point: Vec3 },
     /// Not proven from the fraction `at` on, and why.
     Unproven { at: f64, reason: String },
+}
+
+/// The cutting part as a filled solid.
+fn filled(cutter: &PreparedCutter) -> Result<&Solid, String> {
+    cutter.solid().ok_or_else(|| {
+        format!(
+            "cutter {}: a beam or an indexable cutter has no filled profile to rest on a surface; use a flat, ball, bull-nose, barrel or tapered ball cutter",
+            cutter.definition().id
+        )
+    })
 }
 
 fn cancelled(cancel: &impl CancelSignal) -> Result<(), String> {
@@ -898,35 +910,13 @@ impl PartPiece<'_> {
                 definition.id
             ));
         }
-        let (parts, around) = tool.noncutting_solids();
-        let blunt = |name, solid: &Solid| Body {
-            name,
-            real: *solid,
-            proven: *solid,
-            need: clearance_mm + error,
-            tolerance: None,
-            exact: true,
-        };
-        // Usually one cylinder around all of it is far enough away. It has a
-        // small share of the work, so that a close one costs little.
-        let spent = check.tests;
-        check.max_tests = max_tests.min(spent.saturating_add(256));
-        let whole = surface
-            .prove(&blunt("holder", around), &mut check)?
-            .is_none();
-        (check.tests, check.max_tests) = (spent, max_tests);
-        if !whole {
-            for part in parts {
-                let body = blunt(part.name, &part.solid);
-                if let Some(stop) = surface.prove(&body, &mut check)? {
-                    return if explain {
-                        Ok(Apart::Stopped(surface.explain(&body, stop, &check)?))
-                    } else {
-                        cancelled(check.cancel)?;
-                        Ok(Apart::NotClear)
-                    };
-                }
-            }
+        if let Some((body, stop)) = surface.assembly_stops(tool, clearance_mm, &mut check)? {
+            return if explain {
+                Ok(Apart::Stopped(surface.explain(&body, stop, &check)?))
+            } else {
+                cancelled(check.cancel)?;
+                Ok(Apart::NotClear)
+            };
         }
         Ok(Apart::Proven(core.heights()))
     }
@@ -1017,12 +1007,7 @@ impl ObliqueSurface {
         axis: Vec3,
         allowance_mm: f64,
     ) -> Result<Option<ObliqueContact>, String> {
-        let solid = cutter.solid().ok_or_else(|| {
-            format!(
-                "cutter {}: a beam or an indexable cutter has no filled profile to rest on a surface; use a flat, ball, bull-nose, barrel or tapered ball cutter",
-                cutter.definition().id
-            )
-        })?;
+        let solid = filled(cutter)?;
         if !(allowance_mm.is_finite() && (0. ..=1e6).contains(&allowance_mm)) {
             return Err(format!(
                 "allowance_mm {allowance_mm} must be finite and not negative"
@@ -1114,6 +1099,57 @@ impl ObliqueSurface {
             point: add(base, frame.direction(rest.point)),
             normal: frame.direction(normal),
         }))
+    }
+
+    /// Whether the cutting part, standing at `pose` and grown by
+    /// `allowance_mm`, comes no deeper than `depth_mm` into the surface as
+    /// meshed, measured square to its own side. Decided as `check_move`
+    /// decides it, on the core of the grown cutter: at a sharp corner that
+    /// asks for more (`Solid::core`), never for less.
+    pub(crate) fn admits(
+        &self,
+        cutter: &PreparedCutter,
+        pose: &PoseMove,
+        allowance_mm: f64,
+        depth_mm: f64,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        let real = filled(cutter)?.grown(allowance_mm);
+        let error = self.surface_error;
+        let body = Body {
+            name: "cutting part",
+            real,
+            proven: real
+                .core(depth_mm + error, cutter.top_share())
+                .unwrap_or(real),
+            need: error,
+            tolerance: Some(depth_mm + error),
+            exact: true,
+        };
+        let mut check = Check {
+            pose,
+            fixed: pose.fixed_axis(),
+            guard: self.guard(pose.pose(0.)?.tip),
+            tests: 0,
+            max_tests: usize::MAX,
+            cancel,
+        };
+        Ok(self.prove(&body, &mut check)?.is_none())
+    }
+
+    /// How deep the surface as meshed comes into the cutting part, grown by
+    /// `allowance_mm`, with its tip at `tip`: the greatest distance of a point
+    /// of the surface from the cutter's side. Negative: how near it comes.
+    pub(crate) fn depth(
+        &self,
+        cutter: &PreparedCutter,
+        tip: Vec3,
+        axis: Vec3,
+        allowance_mm: f64,
+    ) -> Result<f64, String> {
+        let axis = unit(axis, "the tool axis")?;
+        let solid = filled(cutter)?.grown(allowance_mm);
+        Ok(self.deepest(&solid, &Pose { tip, axis }).0)
     }
 
     fn guard(&self, near: Vec3) -> f64 {
@@ -1217,6 +1253,40 @@ impl ObliqueSurface {
             (None, Some(heights)) => Ok((self.outside(tool, pose, heights)?, "part")),
             (None, None) => Err("a part in pieces needs at least one".into()),
         }
+    }
+
+    /// Prove the neck, shank and holder `clearance_mm` and the mesh's error
+    /// off every facet over the whole move, or say which of them stops where.
+    fn assembly_stops<C: CancelSignal>(
+        &self,
+        tool: &PreparedAssembly,
+        clearance_mm: f64,
+        check: &mut Check<C>,
+    ) -> Result<Option<(Body<'static>, Stop)>, String> {
+        let (parts, around) = tool.noncutting_solids();
+        let blunt = |name: &'static str, solid: &Solid| Body {
+            name,
+            real: *solid,
+            proven: *solid,
+            need: clearance_mm + self.surface_error,
+            tolerance: None,
+            exact: true,
+        };
+        // Usually one cylinder around all of it is far enough away. It has a
+        // small share of the work, so that a close one costs little.
+        let (spent, most) = (check.tests, check.max_tests);
+        check.max_tests = most.min(spent.saturating_add(256));
+        let whole = self.prove(&blunt("holder", around), check)?.is_none();
+        (check.tests, check.max_tests) = (spent, most);
+        if !whole {
+            for part in parts {
+                let body = blunt(part.name, &part.solid);
+                if let Some(stop) = self.prove(&body, check)? {
+                    return Ok(Some((body, stop)));
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn outside_clear(
@@ -1435,6 +1505,27 @@ impl ObliqueSurface {
                     .into_iter()
                     .fold(0., f64::max);
                 if mid_depth + size <= deep.0 + 1e-6 {
+                    continue;
+                }
+                // The distance is the greatest from any plane beside the solid
+                // (`Solid::separation`), and a point's from the one met at the
+                // middle is known all over the triangle: it comes in no deeper
+                // than under that. A facet that a flat end runs along is so
+                // told by its corners, where the search below takes thousands
+                // of points.
+                let out = (middle[0] * middle[0] + middle[1] * middle[1]).sqrt();
+                let (_, n) = solid.separation([out, middle[2]]);
+                let way = if out > 0. {
+                    [middle[0] / out, middle[1] / out]
+                } else {
+                    [1., 0.]
+                };
+                let most = [a, b, c]
+                    .map(|p| sub(p, middle))
+                    .map(|d| -(n[0] * (way[0] * d[0] + way[1] * d[1]) + n[1] * d[2]))
+                    .into_iter()
+                    .fold(0., f64::max);
+                if mid_depth + most <= deep.0 + 1e-6 {
                     continue;
                 }
                 // Concave over the triangle, so over the lines across it too.

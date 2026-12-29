@@ -253,8 +253,14 @@ _BORE_CYCLES = frozenset(('bore_cycle', 'bore_dwell_cycle', 'bore_stop_cycle', '
 # tool-change pose (TOOL_CHANGE_POSITION, G30). A lathe's preserve_carriage
 # moves no axis and puts every axis under the new tool's offset: each stands
 # where the controller holds it, at a work position no block has commanded
-# (#416). The other modes move no axis to a machine position.
-_TOOL_CHANGE_PLACES = {'z_home': (2,), 'table': (0, 1, 2), 'preserve_carriage': (0, 1, 2)}
+# (#416); its machine_position takes both there first. The other modes move no
+# axis to a machine position.
+_TOOL_CHANGE_PLACES = {
+    'z_home': (2,),
+    'table': (0, 1, 2),
+    'preserve_carriage': (0, 1, 2),
+    'machine_position': (0, 1, 2),
+}
 
 
 def _uncommented(line, parentheses):
@@ -275,6 +281,87 @@ def _uncommented(line, parentheses):
         elif depth == 0:
             out.append(ch)
     return None if depth else ''.join(out)
+
+
+# The moves that keep off the work, or leave it: an axis they do not move may
+# stay where the controller placed it.
+_TRAVERSES = ('rapid', 'shift', 'retract')
+
+
+def _is_lathe(dialect):
+    """Whether a dialect is a lathe's: it writes X as a diameter, changes tools with lathe T words, or declares a
+    lathe X mode (LinuxCNC G7/G8)."""
+    return bool(
+        dialect.x_diameter
+        or dialect.tool_change == 'lathe_t'
+        or any(c.effect in ('lathe_diameter_mode', 'lathe_radius_mode') for c in dialect.commands)
+    )
+
+
+def _beam_tools(tools):
+    """The ids of the program's tools that carry a beam (tools as objects or as their dicts)."""
+
+    def kind(t):
+        c = t['cutter'] if isinstance(t, dict) else t.cutter
+        return (c['shape'] if isinstance(c, dict) else dict(c.shape)).get('kind')
+
+    return frozenset((t['id'] if isinstance(t, dict) else t.id) for t in tools if kind(t) == 'beam')
+
+
+def _start_room(machine):
+    """The machine axes' travel around where a program puts them, for ``_may_name``: what takes a program position to
+    machine X, Y and Z (its origin and what X and Y add), the travel, and the work offset's declared error. None
+    without a crash model, which alone declares both: nothing is guessed. A machine with rotary axes takes the words of
+    explicit joint positions, whose offset may turn with the table: there the error is bounded by its length."""
+    model = getattr(machine, 'crash_model', None)
+    if model is None:
+        return None
+    low, high = tuple(model.work_error_min_mm), tuple(model.work_error_max_mm)
+    kinematics = getattr(machine, 'kinematics', None)
+    if kinematics is None:
+        frame = model.work_to_machine
+        origin, x, y = tuple(frame.origin_mm), tuple(frame.x), tuple(frame.y)
+    else:
+        origin = tuple(o - g for o, g in zip(kinematics.part_to_machine.origin_mm, kinematics.gauge_mm))
+        x, y = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)
+        reach = math.sqrt(sum(max(abs(a), abs(b)) ** 2 for a, b in zip(low, high)))
+        low, high = (-reach,) * 3, (reach,) * 3
+    return origin, (x, y), tuple((a.min_mm, a.max_mm) for a in model.axes), low, high
+
+
+def _may_name(room, position, margin_mm=0.0):
+    """Whether a block may name X, and Y, at ``position``: every machine axis the word commands stays inside its travel
+    wherever the work offset's declared error puts it. (False, False) without ``room``."""
+    if room is None:
+        return (False, False)
+    origin, ways, travel, low, high = room
+
+    def inside(k):
+        at = origin[k] + ways[0][k] * position[0] + ways[1][k] * position[1]
+        return travel[k][0] + margin_mm <= at + low[k] and at + high[k] <= travel[k][1] - margin_mm
+
+    return tuple(all(way[k] == 0 or inside(k) for k in range(3)) for way in ways)
+
+
+def _start_premise(axes, position, room, why=None):
+    """What a program rests on whose tool comes down over ``axes`` (0 X, 1 Y) no block has named, and ``why`` none
+    has."""
+
+    def text(value):
+        out = f'{value:.3f}'.rstrip('0').rstrip('.')
+        return '0' if out == '-0' else out
+
+    why = why or (
+        'the machine declares no axis travel and work offset error to show that naming them stays inside the travel '
+        '(Machine.crash_model)'
+        if room is None
+        else "the work offset's declared error could take the axis past the end of its travel there"
+    )
+    return (
+        f'the program does not name {" and ".join("XY"[i] for i in axes)} before the tool first comes down: every time '
+        f'it is run the machine must stand at work {" ".join("XY"[i] + text(position[i]) for i in axes)} then, where '
+        f'its start or its first tool change leaves it; {why}'
+    )
 
 
 def _axis_words(line, dialect):
@@ -1097,7 +1184,10 @@ class Machine:
     # 'preserve_carriage' (the T word only applies the new offset and no axis
     # moves: the controlled point moves by the new tool's
     # ToolSetting.carriage_to_tip_mm minus the old one's; or, with
-    # tool_change_tip_within_mm, to somewhere within that bound).
+    # tool_change_tip_within_mm, to somewhere within that bound) or
+    # 'machine_position' (the control takes the carriage to a place of its own
+    # at every T word: each tool's controlled point is then somewhere within
+    # tool_change_tip_within_mm of tool_change_tip_at_mm).
     tool_change_position_mode: str = field(kw_only=True)
     tool_xy_offsets_mm: dict | None = field(default=None, kw_only=True)
     tool_change_home_z_mm: float | None = None
@@ -1117,7 +1207,14 @@ class Machine:
     # rapid of X and Z to the program's start position, and no
     # ToolSetting.carriage_to_tip_mm is read. Never assumed: None (the
     # default) is the exact form, placed by each tool's carriage_to_tip_mm.
+    # With 'machine_position', how far any tool's can be from
+    # tool_change_tip_at_mm there.
     tool_change_tip_within_mm: tuple | None = None
+    # With tool_change_position_mode='machine_position': (x radius, z) mm in
+    # work coordinates, where a tool's controlled point is with the carriage
+    # where the control changes tools. The next block after a T word must be
+    # the rapid of X and Z to the program's start position. Never assumed.
+    tool_change_tip_at_mm: tuple | None = field(default=None, kw_only=True)
     # Decimals of the thread lead word (G32/G33 F or K), where the control
     # reads a lead finer than its axis words: FANUC lathes read the G32 lead
     # to 4 decimals of a millimetre and 6 of an inch at increment system
@@ -1176,8 +1273,8 @@ class Machine:
                 'tip_travel_mm is one box of tip positions, which a turning table or head has not: declare the '
                 "machine's own axis travel, gauge_travel_mm"
             )
-        if self.tool_change_position_mode == 'preserve_carriage':
-            raise ValueError('preserve_carriage is a lathe turret without rotary kinematics')
+        if self.tool_change_position_mode in ('preserve_carriage', 'machine_position'):
+            raise ValueError(f'{self.tool_change_position_mode} is a lathe turret without rotary kinematics')
         if self.schedule_post_feeds:
             raise ValueError(
                 'schedule_post_feeds is three-axis: with rotary axes the lowering holds every block to the joint limits'
@@ -1263,10 +1360,12 @@ class Machine:
             'preserve_tip',
             'preserve_spindle',
             'preserve_carriage',
+            'machine_position',
             'z_home',
         ):
             raise ValueError(
-                'tool_change_position_mode must be table, preserve_tip, preserve_spindle, preserve_carriage or z_home'
+                'tool_change_position_mode must be table, preserve_tip, preserve_spindle, preserve_carriage, '
+                'machine_position or z_home'
             )
         if self.tool_change_position_mode == 'preserve_carriage':
             # A lathe whose T word only applies the new tool's offset: the
@@ -1295,11 +1394,37 @@ class Machine:
                     or not all(math.isfinite(v) and abs(v) <= 1e6 for v in offset)
                 ):
                     raise ValueError(f'tool {t.tool!r}: carriage_to_tip_mm must be finite (x radius, z) values')
-        if self.tool_change_tip_within_mm is not None:
-            if self.tool_change_position_mode != 'preserve_carriage':
+        travels = self.tool_change_position_mode == 'machine_position'
+        if travels and (self.dialect.tool_change != 'lathe_t' or self.tool_change_tip_within_mm is None):
+            raise ValueError(
+                'tool_change_position_mode machine_position is a lathe whose control takes the carriage to a place of '
+                "its own at every T<nn><oo> word: state tool_change_tip_at_mm, where a tool's tip is there (x radius, "
+                'z), and tool_change_tip_within_mm, how far any other tool\'s can be from it; camlib assumes neither '
+                '(with each tool\'s own position known, declare "table")'
+            )
+        if travels or self.tool_change_tip_at_mm is not None:
+            try:
+                at = tuple(self.tool_change_tip_at_mm)
+            except TypeError:
+                at = ()
+            if (
+                not travels
+                or len(at) != 2
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in at)
+                or not all(math.isfinite(v) and abs(v) <= 1e6 for v in at)
+            ):
                 raise ValueError(
-                    'tool_change_tip_within_mm bounds where a tool change that moves no axis leaves the new '
-                    'tool: it belongs to tool_change_position_mode "preserve_carriage", and only to it'
+                    "tool_change_tip_at_mm is (x radius, z), two finite values in millimetres: where a tool's tip is "
+                    'with the carriage where the control changes tools. tool_change_position_mode "machine_position" '
+                    'needs it, and only it'
+                )
+            object.__setattr__(self, 'tool_change_tip_at_mm', (float(at[0]), float(at[1])))
+        if self.tool_change_tip_within_mm is not None:
+            if self.tool_change_position_mode != 'preserve_carriage' and not travels:
+                raise ValueError(
+                    "tool_change_tip_within_mm bounds where a lathe's tool change leaves the new tool: it belongs to "
+                    'tool_change_position_mode "preserve_carriage" (no axis moves) or "machine_position" (the control '
+                    'takes the carriage to a place of its own), and only to them'
                 )
             try:
                 bound = tuple(self.tool_change_tip_within_mm)
@@ -1478,6 +1603,7 @@ class Machine:
             'crash_model',
             'gauge_travel_mm',
             'tool_change_tip_within_mm',
+            'tool_change_tip_at_mm',
             'thread_lead_decimals',
             'kinematics',
             'rotary_setup',
@@ -1852,6 +1978,14 @@ class PostProcessor(_TransactionCopy):
         # pose, or a tool change's machine position), with no block written
         # since that names it. Set by _call from the blocks each hook writes.
         self._placed = (False, False, False)
+        # Before the tool first comes down (_come_down): whether that is
+        # still to come, X and Y a block has named since the program began,
+        # the height the tool has stood at, and the X and Y it came down over
+        # unnamed (a premise of the program).
+        self._starts = False
+        self._named = self._named_before = (False, False)
+        self._stood = None
+        self.start_premise = None
         # The operation currently being posted (for dwell refusals that name it).
         self._operation = None
 
@@ -2014,8 +2148,9 @@ class PostProcessor(_TransactionCopy):
     def _no_moving_power(self):
         op = getattr(self, '_operation', None)
         return ValueError(
-            f'{op + ": " if op else ""}the beam\'s power changes on the move (corner_ramp or fly_cut), and this '
-            'controller\'s post writes no such change: its dialect declares no documented way '
+            f'{op + ": " if op else ""}the beam\'s power changes on the move (corner_ramp, fly_cut, or a bevel and a '
+            'straight edge of one cut at different powers), and this controller\'s post writes no such change: its '
+            'dialect declares no documented way '
             "(GCodeDialect.beam_power_moving: 'speed_word', GRBL laser mode; 'analog_output', LinuxCNC M67). Plan "
             'without them, or post for a control that documents one'
         )
@@ -2087,6 +2222,31 @@ class PostProcessor(_TransactionCopy):
                 ),
                 None,
             )
+        self._named_before = getattr(self, '_named', (False, False))
+        if name == 'on_begin':
+            self._starts = self.names_start and not self._turns() and not _beam_tools(getattr(args[0], 'tools', ()))
+        elif name == 'on_tool_change':
+            self._stood = None
+        elif name == 'on_probe' and getattr(self, '_starts', False) and hasattr(self, 'position_mm'):
+            self._name_start()
+        if name == 'on_motion':
+            left = self._come_down(args[0])
+            self._send_to_work(args[0])
+            if left:
+                self._rest_on_start(left)
+        elif name in ('on_beam_start', 'on_beam_mark', 'on_beam_power') or (
+            name == 'on_beam' and args[0].power_percent != 0
+        ):
+            # The beam goes through the sheet where it fires.
+            self._name_work((0, 1), *self._traverse(), fires=True)
+            self._fires = True
+        elif name == 'on_cutter_compensation' and args[0].side != 'off':
+            if not getattr(self, '_fires', False) and not self.machine.dialect.compensation_with_move:
+                # Its block stands alone, and the control joins it with the
+                # move after it: no other block goes between the two.
+                self._name_work((0, 2) if self._turns() else (0, 1, 2), *self._traverse())
+        elif name in ('on_begin', 'on_tool_change'):
+            self._fires = False
         returned = getattr(self, name)(*args)
         if returned is not None:
             if isinstance(returned, str):
@@ -2110,6 +2270,144 @@ class PostProcessor(_TransactionCopy):
             raise ValueError(f'{name} emitted no blocks')
         return self._lines[:]
 
+    # Whether this post's programs name X and Y before the tool first comes
+    # down. (camlib.multiaxis_post writes a rotary machine's start itself.)
+    names_start = True
+
+    def _come_down(self, motion):
+        """Before the tool first comes down, X and Y are named at the height it stands at. A program is run again for
+        the next part, and finds the machine where the last run left it: an axis no block has named is then wherever
+        that part ended, over a clamp perhaps, and a rapid straight down from the start would go in there. Returns the
+        axes that stay unnamed (``_name_start``)."""
+        position = getattr(self, 'position_mm', None)
+        if not getattr(self, '_starts', False) or position is None:
+            return ()
+        self._stood = position[2] if self._stood is None else max(self._stood, position[2])
+        c = motion.curve
+        half = 0.5 * (25.4 if self.machine.output_units == 'inch' else 1) * 10**-self.machine.decimals
+        # An arc in a vertical plane may dip below both its ends.
+        if c.end[2] >= self._stood - half and getattr(c, 'plane', 'xy') == 'xy':
+            return ()
+        return self._name_start()
+
+    def _name_start(self):
+        """A traverse block to the X and Y the program is at, for those no block has named yet: it moves nothing on the
+        first run. An axis whose word could take it past its travel, by the work offset's declared error, is not
+        written (docs/posts.md, "Axis words a straight move leaves out"), and without a declared travel and error
+        neither is: the program then rests on the machine standing there, and says so. Returns those axes."""
+        if self.position_mm is None:
+            return ()
+        self._starts = False
+        due = [i for i in (0, 1) if not self._named[i]]
+        may = _may_name(_start_room(self.machine), self.position_mm)
+        # Written whatever the place: the decoder stands on these words (stand_where_named).
+        self._name_work([i for i in due if may[i]], *self._traverse(), fires=True)
+        left = tuple(i for i in due if not may[i])
+        if left:
+            self.start_premise = _start_premise(left, self.position_mm, _start_room(self.machine))
+        return left
+
+    def _rest_on_start(self, left):
+        """The premise of a move that came down over ``left``: none for an axis the block before a cut
+        (``_send_to_work``) names after all."""
+        named = [_axis_words(line, self.machine.dialect) for line in self._lines]
+        left = [i for i in left if not any(words[i] for words in named)]
+        self.start_premise = _start_premise(left, self.position_mm, _start_room(self.machine)) if left else None
+
+    def names_start_due(self):
+        """Whether the block of ``_name_start`` may still have to be written: such a batch goes through the Python
+        hooks. (Whether a word is safe is asked where the tool comes down: on a turned work frame a move along one
+        work axis takes both machine axes with it.)"""
+        return getattr(self, '_starts', False) and not all(self._named) and _start_room(self.machine) is not None
+
+    def follow_start(self, motions, position):
+        """``_come_down`` for motion events (as dicts) the native formatter writes from ``position``: it writes no
+        block for the start, since none is due (``names_start_due``), and the program may rest on it."""
+        if not getattr(self, '_starts', False):
+            return
+        unit = 25.4 if self.machine.output_units == 'inch' else 1
+        half = 0.5 * unit * 10**-self.machine.decimals
+        named, at = list(self._named), tuple(position)
+        stood = at[2] if self._stood is None else self._stood
+        for m in motions:
+            curve = m['curve']
+            end, plane = curve['end'], curve.get('plane', 'xy')
+            stood = max(stood, at[2])
+            still = [abs(end[i] - at[i]) <= half for i in (0, 1)]
+            if m.get('feed_mm_min') is not None and m['kind'] not in _TRAVERSES and not getattr(self, '_fires', False):
+                # _send_to_work: a block of its own, where the words say the place.
+                for i in (0, 1):
+                    word = float(f'{at[i] / unit:.{self.machine.decimals}f}') * unit
+                    named[i] = named[i] or still[i] and word == at[i]
+            if end[2] < stood - half or plane != 'xy':
+                self._starts = False
+                left = [i for i in (0, 1) if not named[i]]
+                if left:
+                    self.start_premise = _start_premise(left, at, _start_room(self.machine))
+                break
+            arc = curve['kind'] != 'line'
+            named = [n or arc or not s for n, s in zip(named, still)]
+            at = end
+        self._named, self._stood = tuple(named), stood
+
+    def _send_to_work(self, motion):
+        """Before a cut, send the axes that still stand where the controller
+        placed them, and that the cut does not move, to their work position.
+        The part is where the controller's actual work offset has it, and the
+        placed position is not: a cut below the start pose would otherwise be
+        made wherever the spindle stands. A block of its own, so that the tool
+        is over the work before it goes into it; it moves nothing where the
+        offset is as declared. An axis whose position is not a word of the
+        machine is written in the cut's own block instead. A beam is over its
+        work since it fired, and its height is its controller's: it gets no
+        word here."""
+        position = getattr(self, 'position_mm', None)
+        if (
+            position is None
+            or motion.kind in _TRAVERSES
+            or motion.feed_mm_min is None
+            or getattr(self, '_fires', False)
+        ):
+            return
+        half = 0.5 * (25.4 if self.machine.output_units == 'inch' else 1) * 10**-self.machine.decimals
+        axes = [i for i in ((0, 2) if self._turns() else (0, 1, 2)) if abs(motion.curve.end[i] - position[i]) <= half]
+        self._name_work(axes, 'linear', getattr(self, '_feed_rev', None) or motion.feed_mm_min)
+
+    def _turns(self):
+        """Whether the machine is a lathe, whose blocks name no Y."""
+        return self._lathe() if hasattr(self, '_lathe') else False
+
+    def _traverse(self):
+        """The code and the feed of a block over the work: a rapid, or the
+        declared traverse feed of a machine whose rapids run no straight line."""
+        feed = self.machine.traverse_feed_mm_min
+        return ('rapid', None) if feed is None else ('linear', getattr(self, '_feed_rev', None) or feed)
+
+    def _name_work(self, axes, effect, feed, fires=False):
+        """Name the work position of those of ``axes`` that still stand where the controller placed them. One that no
+        word says goes into the block of the cut instead, unless a beam ``fires`` there."""
+        placed = getattr(self, '_placed', (False, False, False))
+        position = getattr(self, 'position_mm', None)
+        if position is None or not any(placed[i] for i in axes):
+            return
+        d = self.machine.dialect
+        unit = 25.4 if self.machine.output_units == 'inch' else 1
+        words, left = [], list(placed)
+        for i in axes:
+            if not placed[i]:
+                continue
+            left[i] = False
+            (word,) = self.words([d.axes[i]], [position[i]])
+            scale = unit * (0.5 if i == 0 and d.x_diameter else 1)
+            # Where a beam fires no other block comes between: its decoder
+            # takes the head to stand where these words say (stand_on_words),
+            # as it does where a mill's tool first comes down.
+            if fires or float(word[len(d.axes[i]) :]) * scale == position[i]:
+                words.append(word)
+        self._placed = tuple(left)
+        if words:
+            self.emit(d.code(effect), *words, *(() if feed is None else self.words([d.feed_word], [feed])))
+
     def _track_placed(self, name, held=()):
         """Which axes are still where the controller placed them after the
         blocks the hook ``name`` wrote (``self._lines``).
@@ -2128,12 +2426,15 @@ class PostProcessor(_TransactionCopy):
         name: it leaves every axis commanded."""
         if name == 'on_begin':
             self._placed = (True, True, True)
+            self._named = (False, False)
             return
         if name == 'on_probe':
             self._placed = (False, False, False)
+            self._named = (True, True)
             return
         d = self.machine.dialect
         placed = list(getattr(self, '_placed', (False, False, False)))
+        named = list(getattr(self, '_named', (False, False)))
         places = _TOOL_CHANGE_PLACES.get(self.machine.tool_change_position_mode, ())
         for k, line in enumerate(self._lines):
             if k < len(held) and held[k]:
@@ -2144,14 +2445,16 @@ class PostProcessor(_TransactionCopy):
             for i, written in enumerate(_axis_words(line, d)):
                 if written:
                     placed[i] = False
-        self._placed = tuple(placed)
+                    if i < 2:
+                        named[i] = True
+        self._placed, self._named = tuple(placed), tuple(named)
 
     def _hold_placed(self, name, before, held):
         """After the decoder read the blocks the last hook ``name`` wrote:
         track them again from ``before`` (the state before that hook),
         leaving out the blocks it held, as the machine check does."""
         if any(held):
-            self._placed = before
+            self._placed, self._named = before, self._named_before
             self._track_placed(name, held)
 
 
@@ -2161,15 +2464,8 @@ class GCodePost(PostProcessor):
     version = '2'
 
     def _lathe(self):
-        """Whether the machine is a lathe: its dialect writes X as a diameter,
-        changes tools with lathe T words, or declares a lathe X mode (LinuxCNC
-        G7/G8)."""
-        d = self.machine.dialect
-        return bool(
-            d.x_diameter
-            or d.tool_change == 'lathe_t'
-            or any(c.effect in ('lathe_diameter_mode', 'lathe_radius_mode') for c in d.commands)
-        )
+        """Whether the machine is a lathe (``_is_lathe``)."""
+        return _is_lathe(self.machine.dialect)
 
     def on_begin(self, program):
         self.geometry_tolerance_mm = program.tolerance_mm
@@ -2409,18 +2705,17 @@ class GCodePost(PostProcessor):
             if getattr(self.machine, 'tool_change_tip_within_mm', None) is not None and getattr(
                 self, '_lathe_tool_mounted', False
             ):
-                # The T word moved no axis and the new tool's point is known
-                # only to be within the machine's stated bound of where the
-                # old one's was (#421): regroup. One rapid of X and Z to
+                # The new tool's point is known only to be within the
+                # machine's stated bound (#421), of where the old one's was
+                # (the T word moved no axis) or of where the control changes
+                # tools: regroup. One rapid of X and Z to
                 # where the plan starts this tool (the start position), both
                 # words written whatever the last block said: nothing has
                 # commanded either axis under the new offset. Each axis runs
                 # there at its own rate; the tool was checked over the whole
-                # box that holds every such path. (The program's first tool
-                # is the one mounted at the start: nothing to regroup.)
-                p = event.position_after_mm
-                self.emit(d.code('rapid'), *self.words((d.axes[0], d.axes[2]), (p[0], p[2])))
-            self._lathe_tool_mounted = True
+                # box that holds every such path.
+                self._go_to_start(event)
+            self._first_lathe_tool(event)
             return
         self.emit(d.tool_word + str(event.number))
         if d.tool_change == 'm6':
@@ -2429,6 +2724,24 @@ class GCodePost(PostProcessor):
             self.emit(d.code('length_on'), d.length_word + str(event.length_register))
         else:
             self.emit(d.length_word + str(event.length_register))
+        if self._lathe():
+            self._first_lathe_tool(event)
+
+    def _go_to_start(self, event):
+        """One rapid of X and Z to where the plan starts the tool just put in place."""
+        d, p = self.machine.dialect, event.position_after_mm
+        self.emit(d.code('rapid'), *self.words((d.axes[0], d.axes[2]), (p[0], p[2])))
+
+    def _first_lathe_tool(self, event):
+        """After the program's first tool is in place, X and Z go to the start by their words. Run again for the next
+        part, the change finds the turret where the last run parked it, with the last tool's tip at the start: the
+        first tool's is off it by the difference of the two offsets, and the plan's first moves, one axis at a time,
+        would run at whatever the other axis then is. Both axes go in one block: whatever their rates the tip stays in
+        the rectangle between where the change left it and the start, over which the setup's run checks the tool
+        against the new bar (``TurningJob::run_again`` in src/turning/ops.rs)."""
+        if not getattr(self, '_lathe_tool_mounted', False):
+            self._lathe_tool_mounted = True
+            self._go_to_start(event)
 
     def on_spindle(self, event):
         d = self.machine.dialect
@@ -3183,6 +3496,10 @@ class GCodeDecoder(_TransactionCopy):
         # tool_change_tip_within_mm: see regroup_pending).
         self._start = tuple(program.initial_position_mm)
         self._regroup = None
+        # A lathe's first tool goes to the start by its words too: whether
+        # that is still due, and where this rapid goes.
+        self._first_due = self._first_tool = False
+        self._regroup_at = self._start
         self.offset = None
         self.rpm = 0
         self.coolant = 'off'
@@ -3250,10 +3567,13 @@ class GCodeDecoder(_TransactionCopy):
 
     @property
     def regroup_pending(self):
-        """True after a T word that left the new tool's point unknown within
+        """True after a lathe tool change that left the new tool's point
+        unknown, until the regroup block is read: the rapid of X and Z to the
+        program's start position. The program's first tool, whose change
+        finds the turret as the last run left it, and every later one under
         the machine's ``tool_change_tip_within_mm`` (a lathe whose tool
-        change moves no axis, #421), until the regroup block is read: the
-        rapid of X and Z to the program's start position. That one rapid may
+        change moves no axis, #421, or goes to a place of its own). That one
+        rapid may
         move both axes off a straight line (the tool was checked over the
         whole box holding every such path), so a decoder that refuses
         two-axis rapids lets it through to ``GCodeDecoder.read_line``, which
@@ -3261,9 +3581,26 @@ class GCodeDecoder(_TransactionCopy):
         return self._regroup is not None
 
     def _regroup_problem(self):
-        """What a program owes after a T word under
-        ``tool_change_tip_within_mm``, for a refusal."""
+        """What a program owes after a lathe's first tool change, or a T
+        word under ``tool_change_tip_within_mm``, for a refusal."""
         d = self.machine.dialect
+        if (place := getattr(self.machine, 'tool_change_tip_at_mm', None)) is not None:
+            at, within = self._regroup_at, self.machine.tool_change_tip_within_mm
+            return (
+                f'after the tool change to {self._regroup.tool!r} its tip is only known to be within radius '
+                f'±{within[0]:g} mm, z ±{within[1]:g} mm (tool_change_tip_within_mm) of radius {place[0]:g}, z '
+                f'{place[1]:g} mm, where the machine changes tools (tool_change_tip_at_mm), so the next block must be '
+                f'the rapid of both axes to the start position, radius {at[0]:g}, z {at[2]:g} mm '
+                f'({d.code("rapid")} {d.axes[0]}.. {d.axes[2]}..), and nothing else; '
+            )
+        if self._first_due:
+            at = self._regroup_at
+            return (
+                f'the first T word is followed by the rapid of X and Z to the program\'s start position, radius '
+                f'{at[0]:g}, z {at[2]:g} mm ({d.code("rapid")} {d.axes[0]}.. {d.axes[2]}..), and nothing else (run '
+                f'again, the program finds the turret with the last tool\'s offset in force, and the tip of '
+                f'{self._regroup.tool!r} is off the start by the difference of the two); '
+            )
         within = self.machine.tool_change_tip_within_mm
         return (
             f'after the tool change to {self._regroup.tool!r} its tip is only known to be within radius '
@@ -3274,8 +3611,9 @@ class GCodeDecoder(_TransactionCopy):
         )
 
     def _read_regroup(self, effects, values):
-        """The block after a T word under ``tool_change_tip_within_mm``: the
-        regroup rapid, and nothing else. Only then is the position known."""
+        """The block after a lathe's first tool change, or a T word under
+        ``tool_change_tip_within_mm``: the regroup rapid, and nothing else.
+        Only then is the position known."""
         d = self.machine.dialect
         x, z = d.axes[0], d.axes[2]
         if effects != ['rapid'] or set(values) != {x, z}:
@@ -3285,14 +3623,18 @@ class GCodeDecoder(_TransactionCopy):
             )
         self.validate_initialized()
         target = (values[x] * self.units * (0.5 if d.x_diameter else 1), self._start[1], values[z] * self.units)
-        if any(abs(a - b) > self.machine.tolerance_mm for a, b in zip(target, self._start)):
+        if any(abs(a - b) > self.machine.tolerance_mm for a, b in zip(target, self._regroup_at)):
             raise ValueError(
                 self._regroup_problem() + f'this rapid goes to radius {target[0]:g}, z {target[2]:g} mm instead. '
                 'Post the program again; do not edit the blocks of a tool change'
             )
         change = self._regroup
-        self.position = target
+        # (The program starts where the plan does: its first tool stands
+        # there, and the words only say so. Where the T word moves no axis
+        # that place is the words' own: stand_where_written.)
+        self.position = target = tuple(self._regroup_at) if self._first_due else target
         self._regroup = None
+        self._first_due = False
         self.tool_pending = False
         return [replace(change, position_after_mm=target)]
 
@@ -3438,6 +3780,10 @@ class GCodeDecoder(_TransactionCopy):
         if context is not None and 'probe' in context:
             if self.cycle_queue or self.cycle_active or self.tap_return is not None:
                 raise ValueError('a probing cycle cannot start inside another cycle')
+            if lines and self._stands_there(lines[0]):
+                # The program's start, named before the probe comes down.
+                self.read_line(lines[0])
+                lines = lines[1:]
             return self._probe_block(lines, context['probe'])
         if not lines and self.cycle_queue:
             return [self._cycle_effect(context)]
@@ -3471,6 +3817,18 @@ class GCodeDecoder(_TransactionCopy):
             self.position = start
             self.tap_return = None
         return result
+
+    def _stands_there(self, line):
+        """Whether a block is a straight move that names X or Y where the machine is, and no other axis."""
+        d = self.machine.dialect
+        code, *words = line.split(' ')
+        straight = {c.code for c in d.commands if c.effect in ('rapid', 'linear')}
+        if code not in straight or self.units is None:
+            return False
+        words = [w for w in words if not w.startswith(d.feed_word)]
+        places = {w[:1]: float(w[1:]) * self.units for w in words if re.fullmatch(r'[A-Z][-+]?(\d+\.?\d*|\.\d+)', w)}
+        at = {d.axes[i]: self.position[i] for i in (0, 1)}
+        return bool(words) and len(places) == len(words) and all(at.get(a) == v for a, v in places.items())
 
     def read_line(self, line, context=None):
         if self.ended:
@@ -3632,7 +3990,7 @@ class GCodeDecoder(_TransactionCopy):
                 if d.length_activation != 'explicit':
                     raise ValueError('unexpected global length command')
                 used.add(d.length_word)
-                output.append(self._length(values.get(d.length_word)))
+                output.extend(self._in_place(self._length(values.get(d.length_word))))
             elif effect == 'spindle_orient':
                 if self.active is None or self.tool_pending or d.oriented_edge_deg is None:
                     raise ValueError('NC oriented spindle stop without tool or declared orientation')
@@ -3798,15 +4156,7 @@ class GCodeDecoder(_TransactionCopy):
                 # T<nn><oo>: tool nn with its offset oo, in one word.
                 self.selected = int(number) // 100
                 regroup = self._activate(self.selected)
-                change = self._length(int(number) % 100)
-                if regroup:
-                    # The tool's point is not known until its regroup rapid
-                    # is read: the change is reported with that block, and
-                    # until then the tool transition is not complete.
-                    self._regroup = change
-                    self.tool_pending = True
-                else:
-                    output.append(change)
+                output.extend(self._in_place(self._length(int(number) % 100), regroup))
             elif d.tool_change == 'direct_t':
                 self._activate(self.selected)
         if d.length_word in values and d.length_word not in used:
@@ -3818,7 +4168,7 @@ class GCodeDecoder(_TransactionCopy):
                 self.length = None
                 self.ready.add('length')
             else:
-                output.append(self._length(number))
+                output.extend(self._in_place(self._length(number)))
         if set(values) - used:
             raise ValueError('unused/unsupported NC words: ' + str(sorted(set(values) - used)))
         return output
@@ -3837,11 +4187,44 @@ class GCodeDecoder(_TransactionCopy):
             raise ValueError('NC beam power S outside 0..beam_s_max')
         return [BeamPower(s / d.beam_s_max * 100)]
 
+    def word_place(self, axis, value_mm):
+        """Where this control takes work axis ``axis`` for the program's own word of ``value_mm``: the nearest place
+        the machine's output resolution can say."""
+        unit = 25.4 if self.machine.output_units == 'inch' else 1
+        return float(f'{value_mm / unit:.{self.machine.decimals}f}') * unit
+
+    def stand_on_words(self, point):
+        """A head that carries a beam, put somewhere by the control (the start, a tool table): X and Y are taken as
+        their words say them, within half a step of the output. The program names them before the beam fires, and
+        that block then moves nothing by the program's own numbers, wherever the head was put."""
+        return (self.word_place(0, point[0]), self.word_place(1, point[1]), point[2])
+
+    def stand_where_named(self, point):
+        """The place a mill's program starts, or its first tool change leaves it: an X or Y the program names before
+        the tool first comes down (PostProcessor._name_start) is taken as its word says it, so that block moves
+        nothing by the program's own numbers."""
+        if self.beams or self._turns_work():
+            return tuple(point)
+        may = _may_name(_start_room(self.machine), point)
+        return (*(self.word_place(i, point[i]) if may[i] else point[i] for i in (0, 1)), point[2])
+
+    def stand_where_written(self, point):
+        """Where a lathe's program starts whose T words move no axis (``preserve_carriage``), or take the carriage to
+        a place of the control's own (``machine_position``): every tool, the first too, is brought to the start position by its words, X as the control reads it, so the start is where they put
+        it (#424), and what each change is checked from."""
+        if not self._turns_work() or self.machine.tool_change_position_mode not in (
+            'preserve_carriage',
+            'machine_position',
+        ):
+            return tuple(point)
+        x = 2 if self.machine.dialect.x_diameter else 1
+        return (self.word_place(0, x * point[0]) / x, point[1], self.word_place(2, point[2]))
+
     def _motion(self, effect, values, context):
         d = self.machine.dialect
         used = set()
         self.validate_initialized()
-        if context is None or self.active is None or self.length is None or self.offset is None or self.tool_pending:
+        if self.active is None or self.length is None or self.offset is None or self.tool_pending:
             raise ValueError('NC motion with unknown attribution/tool/length/offset')
         start = self.position
         end = list(start)
@@ -3860,6 +4243,16 @@ class GCodeDecoder(_TransactionCopy):
         if feed is not None and self.feed_rev is not None:
             if abs(feed - self.feed_rev) > 1e-12 * max(1, feed):
                 raise ValueError('NC feed differs from the feed per revolution in effect (G95 F)')
+        if context is None or 'id' not in context:
+            # Outside a planned move a block may only name the position the
+            # machine is at (the post does before a beam fires, and before
+            # cutter compensation turns on): the check holds the axes it names
+            # to their work position. Anything that moves needs its move.
+            if effect not in ('rapid', 'linear') or end != start:
+                raise ValueError('NC motion with unknown attribution/tool/length/offset')
+            if set(values) - used:
+                raise ValueError('unused/unsupported NC words: ' + str(sorted(set(values) - used)))
+            return None
         curve = Line(start, end)
         if effect in ('arc_cw', 'arc_ccw'):
             u, v, a = {'xy': (0, 1, 2), 'xz': (2, 0, 1), 'yz': (1, 2, 0)}[self.plane]
@@ -4591,6 +4984,8 @@ class GCodeDecoder(_TransactionCopy):
         self.active = next((t for t in choices if t.length_register == 1), choices[0] if choices else None)
         if self.active is None:
             raise ValueError('NC tool absent from machine table')
+        self._first_tool = old is None
+        self._first_due = old is None and self._turns_work()
         if self.machine.tool_change_position_mode == 'preserve_spindle' and old is not None:
             # The tool is changed where the spindle stands (LinuxCNC M6
             # without a configured tool-change move, M-code reference
@@ -4606,7 +5001,7 @@ class GCodeDecoder(_TransactionCopy):
             self.position = (x, y, z + (old.gauge_length_mm - self.active.gauge_length_mm))
         regroup = False
         if (
-            self.machine.tool_change_position_mode == 'preserve_carriage'
+            self.machine.tool_change_position_mode in ('preserve_carriage', 'machine_position')
             and old is not None
             and self.machine.tool_change_tip_within_mm is not None
         ):
@@ -4616,7 +5011,9 @@ class GCodeDecoder(_TransactionCopy):
             # one's was. Nothing more is known until the next block, which
             # must be the regroup rapid to the start position
             # (_read_regroup). No offset is read. The first tool starts at
-            # the program's declared position.
+            # the program's declared position. The same where the control
+            # takes the carriage to a place of its own first: the bound is
+            # then about that place.
             regroup = True
         elif self.machine.tool_change_position_mode == 'preserve_carriage' and old is not None:
             # A lathe T word that only applies the new offset (#416): the
@@ -4629,6 +5026,10 @@ class GCodeDecoder(_TransactionCopy):
             self.position = (x - a[0] + b[0], y, z - a[1] + b[1])
         if self.machine.tool_change_position_mode == 'table':
             self.position = tuple(self.active.position_after_mm)
+            if self.active.tool in self.beams:
+                self.position = self.stand_on_words(self.position)
+            elif self._first_tool:
+                self.position = self.stand_where_named(self.position)
         elif self.machine.tool_change_position_mode == 'z_home':
             # M6 sends the spindle to machine Z home; XY stays.
             m = self.machine
@@ -4637,6 +5038,21 @@ class GCodeDecoder(_TransactionCopy):
         self.length = None
         self.tool_pending = True
         return regroup
+
+    def _turns_work(self):
+        """Whether this is a lathe's program (a machine with rotary axes has its own)."""
+        return getattr(self.machine, 'kinematics', None) is None and _is_lathe(self.machine.dialect)
+
+    def _in_place(self, change, regroup=False):
+        """The events of a tool change whose last word is read: the change, or on a lathe whose tool's point is not
+        known until its regroup rapid is read (``regroup_pending``) none yet. It is then reported with that block, and
+        until then the tool transition is not complete."""
+        if not regroup and not self._first_due:
+            return [change]
+        self._regroup = change
+        self._regroup_at = self.position if self._first_due else self._start
+        self.tool_pending = True
+        return []
 
     def _length(self, number):
         if self.active is None:
@@ -4651,6 +5067,8 @@ class GCodeDecoder(_TransactionCopy):
             # The table is an explicit pose premise after this tool/edge selection.
             if self.machine.tool_change_position_mode == 'table':
                 self.position = tuple(edge.position_after_mm)
+                if self._first_tool:
+                    self.position = self.stand_where_named(self.position)
         elif number != self.active.length_register or not self.tool_pending:
             raise ValueError('NC tool/length register differs from configured table')
         self.length = int(number)
@@ -4711,11 +5129,13 @@ class NativeGCodeDecoder(GCodeDecoder):
         if decoded is None:
             return super().read_line(line, context)
         self.validate_initialized()
-        if context is None or self.active is None or self.length is None or self.offset is None or self.tool_pending:
+        if self.active is None or self.length is None or self.offset is None or self.tool_pending:
             raise ValueError('NC motion with unknown attribution/tool/length/offset')
         kind, end, center, sweep, feed, rapid = decoded
         if kind == 0 and tuple(end) == tuple(self.position):
             return []
+        if context is None or 'id' not in context:
+            raise ValueError('NC motion with unknown attribution/tool/length/offset')
         curve = (
             Line(self.position, end)
             if kind == 0
@@ -5049,6 +5469,12 @@ class PostEngine:
         ):
             raise ValueError('initialization must not move/select tools or change source setup')
         decoder.validate_initialized()
+        if decoder.beams:
+            decoder.position = decoder.stand_on_words(decoder.position)
+        elif getattr(post, '_starts', False):
+            decoder.position = decoder.stand_where_named(decoder.position)
+        else:
+            decoder.position = decoder.stand_where_written(decoder.position)
         definition = dict(
             machine=m.to_dict(),
             post=type(post).__module__ + '.' + type(post).__qualname__,
@@ -5072,10 +5498,13 @@ class PostEngine:
             'max_normal_accel_mm_s2',
             'max_axis_feed_mm_min',
             'gauge_travel_mm',
-            'tool_change_tip_within_mm',
         ):
             if getattr(m, key) is not None:
                 settings[key] = getattr(m, key)
+        if m.tool_change_tip_within_mm is not None and m.tool_change_tip_at_mm is None:
+            # (The control's own place to change tools is within its travel:
+            # only where the program goes on from there is checked.)
+            settings['tool_change_tip_within_mm'] = m.tool_change_tip_within_mm
         if getattr(m, 'compensation_unwritten', False):
             # Declared by the machine's owner: its controller applies a
             # whole compensation amount from its own setup, with no word.
@@ -5111,6 +5540,12 @@ class PostEngine:
         if self.decoder is None:
             raise ValueError('begin engine first')
         return self.decoder.position
+
+    @property
+    def premises(self):
+        """What the program rests on besides the machine's declaration, one sentence each."""
+        premise = getattr(self.post, 'start_premise', None)
+        return () if premise is None else (premise,)
 
     @property
     def pending(self):
@@ -5150,6 +5585,8 @@ class PostEngine:
                 for name in ('read', 'read_line', '_motion', 'validate_initialized')
             )
             or decoder.rules is not decoder._compiled_rules
+            # The block that names X and Y before the tool first comes down.
+            or post.names_start_due()
         ):
             return None
         native_post = self.__dict__.get('_native_default')
@@ -5287,16 +5724,20 @@ class PostEngine:
                 and not decoder.cycle_queue
                 and not getattr(post, '_pending_compensation', None)
                 and getattr(post, '_pending_beam_power', None) is None
+                # (The first descent may be over by now, or not.)
+                and not post.names_start_due()
             ):
                 decoder.validate_initialized()
                 if decoder.active is None or decoder.length is None or decoder.offset is None or decoder.tool_pending:
                     raise ValueError('NC motion with unknown attribution/tool/length/offset')
+                post.follow_start((e['motion'] for e in events[i:j]), decoder.position)
                 lines, decoded, position, plane, placed = fast.motions(
                     _json([e['motion'] for e in events[i:j]]),
                     decoder.position,
                     decoder.units,
                     decoder.plane,
                     tuple(post._placed),
+                    not getattr(post, '_fires', False),
                 )
                 # The native batch wrote these motions' axis words (on_motion
                 # leaves out the words of axes the controller placed).
@@ -5460,11 +5901,20 @@ class PostEngine:
                 raise ValueError('NC motion with unknown attribution/tool/length/offset')
             try:
                 raw, position, plane, placed = self._session.consume_default(
-                    _json(source), fast, d.position, d.units, d.plane, d.active.tool, tuple(self.post._placed), cancel
+                    _json(source),
+                    fast,
+                    d.position,
+                    d.units,
+                    d.plane,
+                    d.active.tool,
+                    tuple(self.post._placed),
+                    not getattr(self.post, '_fires', False),
+                    cancel,
                 )
             except ValueError as error:
                 refusal = error
             else:
+                self.post.follow_start((e['motion'] for e in source), d.position)
                 d.position, d.plane = tuple(position), plane
                 self.post._placed = tuple(placed)
                 if plane is not None:

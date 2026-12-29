@@ -8,10 +8,10 @@ for milling and a spindle for turning, changed by M codes the configuration rema
 
 Program shape:
 
-    G21 G90 G18 G7 ...             one code a block
+    G21 G90 G18 G7 ... G61         one code a block
     T1 M6 / G43 H1                 a turning tool and its offsets
     G97 S1200 M3 / G95 $0 F0.2     turning, X a diameter (G7)
-    M428                           the configuration's words: the spindle is the C axis
+    M428 / G61                     the configuration's words: the spindle is the C axis; the path mode said again
     T5 M6 / G43 H5                 a live tool
     M3 S2000 $1                    the live spindle ($ names it)
     G0 C-90 / M110                 C, and the spindle's brake where the configuration has one
@@ -24,6 +24,10 @@ Program shape:
     M429                           the spindle is a spindle again
     M2
 
+G61, the exact path mode: moves run through their programmed points, where G64 (which a configuration may start in)
+blends corners. The configuration's blocks are remaps that may leave another path mode behind, so it is said again after
+each of them. The decoder reads no move before it, at the start and after such a change, and refuses G64.
+
 Premises (declared, not checked on the machine):
 - The words that change between the spindle and the C axis are the configuration's (``to_c_axis``, ``to_turning``: whole
   blocks, in order). In the shipped simulation M428 is milling and M429 turning; other configurations differ, so they
@@ -35,7 +39,9 @@ Premises (declared, not checked on the machine):
 - The live spindle is ``live_spindle_number`` ([TRAJ] SPINDLES), with an index encoder if it taps.
 - ``live_orient`` needs the live spindle's orientation wired in HAL (M19 waits for spindle.N.is-oriented) and says where
   the bar's edge points at that angle, which depends on how the bar is set.
-- G43 changes the offsets and moves nothing, so the new tool's X and Z are said in full after it.
+- G43 changes the offsets and moves nothing, so the new tool's X and Z are said in full after it. Where M6 leaves the
+  turret is the configuration's: it stands, or with [EMCIO] TOOL_CHANGE_POSITION or TOOL_CHANGE_AT_G30 goes to a place
+  of its own (docs/src/config/ini-config.adoc). The job says which (``MillTurnJob(tool_change=...)``), or a crash_model.
 - A G0 with several axes is one coordinated line (emccanon.cc 1038-1062).
 """
 
@@ -89,7 +95,8 @@ class LinuxCNCMillTurnPost(MillTurnPost):
         return [b + " $0" for b in super().thread(words, lead)]
 
     def spindle_mode(self, mode):
-        return list(self.machine.to_c_axis if mode == "c_axis" else self.machine.to_turning)
+        # What these blocks do besides is the configuration's own.
+        return [*(self.machine.to_c_axis if mode == "c_axis" else self.machine.to_turning), "G61"]
 
     def live_spindle(self, live):
         spindle = f"${self.machine.live_spindle_number}"
@@ -121,7 +128,8 @@ class LinuxCNCMillTurnPost(MillTurnPost):
 
 
 class LinuxCNCMillTurnDecoder(MillTurnDecoder):
-    ignored = frozenset(("G90", "G91.1", "G49", "G80", "G92.1", "G61"))
+    ignored = frozenset(("G90", "G91.1", "G49", "G80", "G92.1"))
+    exact_path = "G61"
 
     def __init__(self, machine, start):
         super().__init__(machine, start)
@@ -147,6 +155,7 @@ class LinuxCNCMillTurnDecoder(MillTurnDecoder):
         self.c_axis = done[0] == "c_axis"
         # The joints keep their places; where C is on its scale is not known until a word says it.
         self.c = None
+        self.exact = False
         return [dict(do="spindle_mode", mode=done[0])]
 
     def control(self, codes, values):

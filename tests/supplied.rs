@@ -300,8 +300,10 @@ fn the_posted_program_holds_the_supplied_moves_and_decodes_back() {
     let program = report["program"].as_str().unwrap();
     // The supplied moves at the machine's 3 decimals, in order, between the
     // operation's own spindle/coolant words and the next tool change.
+    // Facing before it turns the same tool at the same speed: only its flood
+    // is changed for mist, and the spindle keeps turning (#850).
     let expected = [
-        "M3 S9000",
+        "M9",
         "M7",
         "G0 X6 Y6.123 Z8",
         "G0 X6 Y6.123 Z5.5",
@@ -317,8 +319,9 @@ fn the_posted_program_holds_the_supplied_moves_and_decodes_back() {
     let lines: Vec<&str> = program.lines().collect();
     let at = lines
         .iter()
-        .position(|l| *l == expected[0])
-        .unwrap_or_else(|| panic!("{program}"));
+        .position(|l| *l == expected[1])
+        .unwrap_or_else(|| panic!("{program}"))
+        - 1;
     assert_eq!(&lines[at..at + expected.len()], expected, "{program}");
 }
 
@@ -653,7 +656,7 @@ fn a_beam_or_a_probe_runs_no_supplied_toolpath() {
     let m = manifest(&input(None));
     let stock = Stock::new(m.stock.height().unwrap().clone()).unwrap();
     for (shape, message) in [
-        (camlib::tool::CutterShape::Beam, "three-axis milling"),
+        (camlib::tool::CutterShape::BEAM, "three-axis milling"),
         (camlib::tool::CutterShape::Probe, "is a probe"),
     ] {
         let mut tool = m.tools[0].clone();
