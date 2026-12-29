@@ -40,7 +40,7 @@ the tenth on `fix/swarf-certificate`,
 the eleventh on `fix/trace-breakthrough`,
 the next six on `fix/finishing-gaps`, the next five on `fix/scallop-links`, the next three on
 `fix/waterline-links`, the next five on `fix/scallop-walls`,
-the next on `fix/thin-faces`, the next on `fix/waterline-speed`, the rest on `fix/one-wall-at-a-time`:
+the next on `fix/thin-faces`, the next on `fix/waterline-speed`, the next on `fix/one-wall-at-a-time`, the rest on `fix/fillet-ridges`:
 
 | What was wrong | What changed |
 |---|---|
@@ -78,6 +78,7 @@ the next on `fix/thin-faces`, the next on `fix/waterline-speed`, the rest on `fi
 | `Waterline` takes up to a hundred times as long on a level with one sharp inside corner: every cell of the level is halved for it, down to the finest | only the cell that cannot be proven is split |
 | `Waterline` cuts a pocket's wall, an island in it and the outline round both in turns, entering each again from the top at every level | each wall is cut from top to bottom on its own; a wall an island runs into comes after the island |
 | A steep pass ends in scraps of a few millimetres along the foot of a wall and where the slope is about the limit, each with a ramp from the top | a stretch shorter than four ball radii there (within 5 degrees of the limit) is cut on through |
+| `Waterline` spaces its levels as for a flat wall in a rounding the ball nearly fills: ridges many times as high as asked | an in-between level there, where the ridge is too high |
 
 ## Known and not fixed yet
 

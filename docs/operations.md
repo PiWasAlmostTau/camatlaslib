@@ -4137,6 +4137,15 @@ planning time grow on drafted or curved parts; once the stepdown is fine
 enough that the wall scallop's gain is under the tolerance, no sub-levels are
 added and the cycle is unchanged.
 
+In-between levels in tight roundings (fork): in a concave rounding of radius F
+the contact of a ball of radius R goes `F / (F - R)` times as far as the ball,
+and the scallop grows by as much: nine times at F = 9, R = 8. So on a gap
+between levels where the facets curve that tightly on the way down, a
+sub-level is also cut wherever the ball on the contour above leaves more than
+`scallop_mm + 2 * contour_error_mm` at the point the sub-level's ball touches,
+whatever the slope there. A stretch kept for that alone and shorter than four
+ball radii is left out unless it would leave over twice as much.
+
 Short stretches past a slope limit (fork): a contour along where the surface
 has the limit's slope, or along the foot of a wall, is within the limits and
 past them in turns, and came apart into scraps of a few millimetres, each

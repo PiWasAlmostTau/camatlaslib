@@ -1333,6 +1333,91 @@ struct LevelSlot {
     /// level's gap over the widest allowed spacing `D`, minus the 1e-9 tie
     /// (#46). Infinity on main levels, which keep every sample.
     keep_below: f64,
+    /// Sub-levels only: a rounding not much larger than the ball is in reach
+    /// (`tight_fillets`), so a sample past `keep_below` is also kept where the
+    /// level above leaves too high a ridge there.
+    fillet: bool,
+}
+
+/// Where two facets form part of a rounding (a concave one, curved on the way
+/// down) that the ball nearly fills.
+struct TightFillet {
+    /// The tip heights the ball touches it at.
+    tips: (f64, f64),
+    /// Levels a spacing P apart leave a ridge `P * P * ridge` high in it.
+    ridge: f64,
+}
+/// The roundings a ball of `radius` leaves higher ridges in than on a flat
+/// face of the same slope. In one of radius F the contact goes `F / (F -
+/// radius)` times as far as the ball, and the ridge between two passes grows
+/// by as much: ninefold at 9 mm for a ball of 8 mm.
+///
+/// The curvature is taken across each edge two facets share. One the ball
+/// does not fit in is left out: it touches the two sides, not the rounding.
+fn tight_fillets(triangles: &[[[f64; 3]; 3]], radius: f64) -> Vec<TightFillet> {
+    let sub = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] { std::array::from_fn(|k| a[k] - b[k]) };
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let bits = |p: [f64; 3]| p.map(|x| (x + 0.).to_bits());
+    let mut open: HashMap<[[u64; 3]; 2], (usize, [f64; 3], f64)> = HashMap::new();
+    let mut found = vec![];
+    for (i, t) in triangles.iter().enumerate() {
+        let n = cross(sub(t[1], t[0]), sub(t[2], t[0]));
+        let twice_area = dot(n, n).sqrt();
+        if twice_area <= 1e-12 || n[2] <= 0. {
+            continue;
+        }
+        let n = n.map(|x| x / twice_area);
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            let mut key = [bits(a), bits(b)];
+            key.sort_unstable();
+            let Some((other, m, width)) = open.remove(&key) else {
+                open.insert(key, (i, n, twice_area));
+                continue;
+            };
+            let edge = sub(b, a);
+            let length = dot(edge, edge).sqrt();
+            // The far corner of the one stands above the face of the other.
+            let far = t[(k + 2) % 3];
+            let angle = dot(cross(m, n), cross(m, n)).sqrt().atan2(dot(m, n));
+            if dot(sub(far, a), m) <= 0. || !(1e-3..0.8).contains(&angle) {
+                continue;
+            }
+            let middle: [f64; 3] = std::array::from_fn(|k| m[k] + n[k]);
+            let middle = middle.map(|x| x / dot(middle, middle).sqrt());
+            let sin2 = 1. - middle[2] * middle[2];
+            if sin2 <= 1e-6 {
+                continue;
+            }
+            // Between the middles of the two strips, and only what of it is
+            // on the way down: a pocket's upright corners do not count.
+            let curved = angle / (0.5 * (width + twice_area) / length);
+            let down = (1. - (edge[2] / length).powi(2) / sin2).max(0.);
+            let fill = curved * down * radius;
+            if !(0.3..1.1).contains(&fill) {
+                continue;
+            }
+            let corners = triangles[other].iter().chain(t).map(|p| p[2]);
+            let (low, high) = corners.fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), z| {
+                (l.min(z), h.max(z))
+            });
+            found.push(TightFillet {
+                tips: (
+                    low - radius * (1. - m[2].min(n[2])),
+                    high - radius * (1. - m[2].max(n[2])),
+                ),
+                ridge: 1. / (8. * sin2 * radius * (1. - fill.min(0.98))),
+            });
+        }
+    }
+    found
 }
 
 /// One piece a ball waterline level cuts (#46): a closed loop or an open run
@@ -1565,6 +1650,16 @@ fn ring_box(ring: &[[f64; 2]]) -> [f64; 4] {
         },
     )
 }
+/// How far a point is from a ring.
+fn ring_distance(p: [f64; 2], ring: &[[f64; 2]]) -> f64 {
+    let edges = ring.iter().zip(ring.iter().cycle().skip(1));
+    edges.fold(f64::INFINITY, |least, (a, b)| {
+        let (e, q) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
+        let t = (e[0] * q[0] + e[1] * q[1]) / (e[0] * e[0] + e[1] * e[1]).max(1e-300);
+        let t = t.clamp(0., 1.);
+        least.min(metallic::hypot(q[0] - t * e[0], q[1] - t * e[1]))
+    })
+}
 /// Even-odd point-in-polygon test of a closed ring.
 fn point_in_ring(p: [f64; 2], ring: &[[f64; 2]]) -> bool {
     let mut inside = false;
@@ -1718,9 +1813,9 @@ const SLOPE_PAST: f64 = 5. * std::f64::consts::PI / 180.;
 /// whether it is within the slope limits, and within them or near them.
 type SlopeSample = ([f64; 2], f64, bool, bool);
 /// Counts the stretches a little past the slope limits, or at the foot of what
-/// is within them, as within them where they are shorter than `max_gap` and lie between two that are: each scrap
-/// was otherwise left and entered from above again, down a ramp many times
-/// as long as the gap.
+/// is within them, as within them where they are shorter than `max_gap` and
+/// lie between two that are: each scrap was otherwise left and entered from
+/// above again, down a ramp many times as long as the gap.
 fn over_short_gaps(samples: &mut [SlopeSample], closed: bool, max_gap: f64) {
     let n = samples.len();
     let Some(first) = samples.iter().position(|s| s.2) else {
@@ -2417,6 +2512,7 @@ impl WaterlinePlan {
                 ramp_from: (i > 0).then(|| main_z[i - 1]),
                 last_main: i + 1 == levels,
                 keep_below: f64::INFINITY,
+                fillet: false,
             })
             .collect();
         // In-between levels on shallow slopes (#46), ball end mills only. On
@@ -2513,11 +2609,26 @@ impl WaterlinePlan {
                 // anywhere: its contours would be computed for nothing
                 // (#398). The 1e-12 covers the rounding of sin. Exact: the
                 // levels left out are the ones the keep test empties.
+                // A rounding the ball nearly fills needs closer levels too,
+                // whatever its slope.
+                let mut fillet = vec![false; gaps * k_max];
+                let ridge = scallop + 2. * op.contour_error_mm;
+                for f in tight_fillets(&op.surface.triangles, radius) {
+                    let start = main_z.partition_point(|&z| z >= f.tips.1).saturating_sub(1);
+                    let end = main_z.partition_point(|&z| z > f.tips.0).min(gaps);
+                    for gap in start..end {
+                        for k in 1..=k_max {
+                            let parent = (main_z[gap] - main_z[gap + 1]) / 2f64.powi(k as i32 - 1);
+                            fillet[(k - 1) * gaps + gap] |= parent * parent * f.ridge > ridge;
+                        }
+                    }
+                }
                 let slope_floor = limits.map(|(lo, _)| (lo - 1e-9).max(0.).sin() - 1e-12);
                 for gap in 0..gaps {
                     let (za, zb) = (main_z[gap], main_z[gap + 1]);
                     for k in 1..=k_max {
-                        if !eligible[(k - 1) * gaps + gap] {
+                        let fillet = fillet[(k - 1) * gaps + gap];
+                        if !eligible[(k - 1) * gaps + gap] && !fillet {
                             continue;
                         }
                         let step = (za - zb) / 2f64.powi(k as i32);
@@ -2526,7 +2637,7 @@ impl WaterlinePlan {
                         // sin(tg) < P / D - 1e-9, P the parent spacing of
                         // this gap (#46).
                         let keep_below = (za - zb) / 2f64.powi(k as i32 - 1) / d - 1e-9;
-                        if slope_floor.is_some_and(|floor| keep_below <= floor) {
+                        if !fillet && slope_floor.is_some_and(|floor| keep_below <= floor) {
                             continue;
                         }
                         let mut j = 1;
@@ -2537,6 +2648,7 @@ impl WaterlinePlan {
                                 ramp_from: None,
                                 last_main: false,
                                 keep_below,
+                                fillet,
                             });
                             j += 2;
                         }
@@ -3060,6 +3172,18 @@ impl WaterlinePlan {
             cancelled(cancel)?;
             let depth = self.schedule[self.slot].depth;
             let keep_below = self.schedule[self.slot].keep_below;
+            // The contours of the level this one is halfway down from.
+            let parent = (0..self.slot)
+                .rev()
+                .find(|&s| self.schedule[s].depth < depth);
+            let parent = parent.filter(|_| self.schedule[self.slot].fillet);
+            let parent: Option<(f64, Vec<Vec<[f64; 2]>>)> = parent.map(|s| {
+                let of = (0..rings.len()).filter(|&r| ring_slots[r] == s);
+                (
+                    self.part_center(self.schedule[s].z),
+                    of.map(|r| rings[r].clone()).collect(),
+                )
+            });
             let contours = self.next_contours(cancel)?;
             let z = contours.report.tip_z_mm;
             let work = sum(self.report.work, contours.report.work);
@@ -3138,6 +3262,7 @@ impl WaterlinePlan {
                 };
                 let spacing = self.radius / 4.;
                 let (surface, inflated, slope) = (&self.surface, self.inflated, self.limits);
+                let ridge = self.report.scallop_mm.unwrap_or(0.) + 2. * self.op.contour_error_mm;
                 // An in-between level keeps only the parts whose parent
                 // spacing along the surface was too wide: the greatest
                 // contact angle at the sample must satisfy
@@ -3158,6 +3283,8 @@ impl WaterlinePlan {
                 // `past`: how far past the slope limits (radians) still counts.
                 // `known`: what was settled for a sample of the contour.
                 let known = std::cell::RefCell::new(HashMap::<[u64; 2], bool>::new());
+                // The ridge at each sample kept for it alone.
+                let ridges = std::cell::RefCell::new(HashMap::<[u64; 2], f64>::new());
                 let mut keep = |p: [f64; 2], scallop: bool, past: f64| -> Result<bool, String> {
                     if !scallop
                         && past == 0.
@@ -3180,7 +3307,22 @@ impl WaterlinePlan {
                         let here = contact(0., 0.)?;
                         let (least, greatest) = here.as_ref().map_or((0., 0.), |c| c.angles);
                         if scallop && greatest.sin() >= keep_below {
-                            return Ok(false);
+                            // In a rounding: what the ball on the level above
+                            // leaves at the point this level touches.
+                            let left = match (&parent, &here) {
+                                (Some((z, rings)), Some(here)) => {
+                                    let [x, y, touched] = here.point;
+                                    let away = (rings.iter())
+                                        .map(|ring| ring_distance([x, y], ring))
+                                        .fold(f64::INFINITY, f64::min);
+                                    metallic::hypot(away, z - touched) - inflated
+                                }
+                                _ => 0.,
+                            };
+                            if left <= ridge {
+                                return Ok(false);
+                            }
+                            ridges.borrow_mut().insert(p.map(f64::to_bits), left);
                         }
                         if known.borrow().get(&p.map(f64::to_bits)) == Some(&true) {
                             return Ok(true);
@@ -3337,7 +3479,21 @@ impl WaterlinePlan {
                         whole_path(&mut loops);
                         continue;
                     }
-                    let runs = if limited { runs } else { join(runs) };
+                    let mut runs = if limited { runs } else { join(runs) };
+                    // A scrap along a rounding where the ridge is about as
+                    // high as is let stand costs a ramp from the top for
+                    // little.
+                    let ridges = ridges.borrow();
+                    runs.retain(|run| {
+                        let low = |p: &[f64; 2]| {
+                            let left = ridges.get(&p.map(f64::to_bits));
+                            left.is_some_and(|&left| left <= 2. * ridge)
+                        };
+                        let length: f64 = (run.windows(2))
+                            .map(|w| metallic::hypot(w[1][0] - w[0][0], w[1][1] - w[0][1]))
+                            .sum();
+                        length >= BRIDGE_RADII * self.radius || !run.iter().all(low)
+                    });
                     loops.extend(runs.into_iter().map(|run| {
                         (
                             owner,
@@ -6262,6 +6418,48 @@ mod entry_tests {
             .map(|l| l.iter().map(|_| of(k.next().unwrap())).collect())
             .collect();
         (found, stacks.into_iter().map(|s| s.parents).collect())
+    }
+
+    #[test]
+    fn tight_fillets_are_the_roundings_the_ball_nearly_fills() {
+        // A rounding of `radius`, facets of 5 degrees, 10 mm long, its middle
+        // line along Y (or upright), hollow or bulging.
+        let bend = |radius: f64, hollow: bool, upright: bool| {
+            let at = |k: usize, y: f64| {
+                let a = (5. * k as f64).to_radians();
+                let (x, z) = (radius * a.sin(), radius * a.cos());
+                if upright {
+                    // Leaning a little, so that its facets face up.
+                    [x + 0.01 * y * a.sin(), z + 0.01 * y * a.cos(), y]
+                } else {
+                    [x, y, if hollow { -z } else { z }]
+                }
+            };
+            let facets = (2..17).flat_map(|k| {
+                let (a, b, c, d) = (at(k, 0.), at(k + 1, 0.), at(k + 1, 10.), at(k, 10.));
+                [[a, b, c], [a, c, d]]
+            });
+            facets
+                .map(|[a, b, c]| {
+                    let up = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+                    if up < 0. { [a, c, b] } else { [a, b, c] }
+                })
+                .collect::<Vec<_>>()
+        };
+        let found = tight_fillets(&bend(9., true, false), 8.);
+        assert!(!found.is_empty());
+        for f in &found {
+            // Nine times a flat face's P * P / (8 * R * sin(t)^2), within the
+            // facets' own error; the tips a little wide of the ball's.
+            let nine = 9. / (8. * 8.);
+            assert!(f.ridge > 0.9 * nine, "{}", f.ridge);
+            assert!(f.tips.0 > -9.5 && f.tips.1 < -1., "{:?}", f.tips);
+        }
+        assert!(tight_fillets(&bend(9., false, false), 8.).is_empty());
+        assert!(tight_fillets(&bend(9., true, true), 8.).is_empty());
+        // Too wide to matter, and too tight for the ball to fit.
+        assert!(tight_fillets(&bend(40., true, false), 8.).is_empty());
+        assert!(tight_fillets(&bend(6., true, false), 8.).is_empty());
     }
 
     #[test]
