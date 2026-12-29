@@ -64,8 +64,8 @@ the next six on `fix/finishing-gaps`, the rest on `fix/scallop-links`:
 | `Scallop` crashes on a ring drawn together to a point, and refuses rings about the origin ("query coordinates must be finite") | such a ring is left out; a length of rounding is 0 |
 | a ramp into a bent pass is reached straight across the bend, through an avoid area or standing stock | along the pass |
 | `steep_and_shallow` offers rows or a spiral for the shallow part | also `shallow="scallop"` |
-| `Waterline` ramps down from the top of the wall again at every level it can't step down to: the finished wall counts as stock standing beside the loop | where the part itself fills a stock cell it is not stock, for the height a ramp starts at and for what a link may meet |
-| `Waterline` with `slope_from_deg` ends a level early in a rounding the ball nearly fills: the contact jumps past steep surface | the level after such a jump is cut too |
+| `Waterline` ramps down from the top of the stock again at every level it can't step down to, though the levels above have cut most of the way: the stock's cells beside a wall keep the wall's height | what those passes have cut counts as gone, for the height a ramp starts at, all along the loop, and for what a link may meet |
+| `Waterline` with `slope_from_deg` ends a level early in a rounding the ball nearly fills: the contact jumps past steep surface | the level after such a jump over a rounding is cut too |
 
 ## Known and not fixed yet
 

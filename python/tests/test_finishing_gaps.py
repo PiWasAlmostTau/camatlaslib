@@ -323,52 +323,37 @@ class RampOntoABentPassTest(unittest.TestCase):
                     self.assertGreater(away, 3 - 1e-3, (move["kind"], x, y, z))
 
 
-class WaterlineBesideAFinishedWallTest(unittest.TestCase):
-    def test_a_way_down_starts_where_the_stock_stands_not_at_the_walls_top(self):
-        # A slot with steep walls, its upper half cut by one operation and its lower half by the next. The next one's
-        # first level is 1 mm under what is cut; the finished wall over it is no stock to ramp down through.
-        def ring(z):
-            x, y = 15 + z * math.tan(math.radians(10)), 5 + z * math.tan(math.radians(10))
+class WaterlineRoundABossTest(unittest.TestCase):
+    def test_a_level_is_entered_from_what_the_level_above_has_cut(self):
+        # Round a boss in a solid block no level is linked to the next: beyond the last loop stock stands at the block's
+        # top. Each one is entered on a ramp, but only down from the level above, which has been round there already.
+        def ring(x, y, z):
             return ((-x, -y, z), (x, -y, z), (x, y, z), (-x, y, z))
 
-        top, foot, rim = ring(0), ring(-14), ((-25, -15, 0), (25, -15, 0), (25, 15, 0), (-25, 15, 0))
-        slot = faces(
+        top, foot, rim = ring(6, 5, -5), ring(6, 5, -13), ring(14, 13, -13)
+        boss = faces(
             *((foot[k - 1], foot[k], top[k], top[k - 1]) for k in range(4)),
-            *((top[k - 1], top[k], rim[k], rim[k - 1]) for k in range(4)),
-            foot,
+            *((rim[k - 1], rim[k], foot[k], foot[k - 1]) for k in range(4)),
+            top,
         )
-        tool = ball(2.5)
-        halves = [
-            camlib.Waterline(
-                name,
-                tool,
-                slot,
-                floor_z_mm=-14,
-                top_z_mm=high,
-                bottom_z_mm=low,
-                stepdown_mm=1,
-                clearance_z_mm=30,
-                entry=camlib.RampEntry(3),
-                **COMMON,
-            )
-            for name, high, low in (("upper", -1, -7), ("lower", -8, -13))
-        ]
-        ways = []
-        with Simulation(
-            stock=camlib.DexelStockSpec((-25, -15, -16), (25, 15, 0), 0.5),
-            tools=(tool,),
-            operations=halves,
-            revision="1",
-            initial_position_mm=(0, 0, 40),
-        ) as sim:
-            for update in sim.run_operations():
-                if isinstance(update, Update) and update.motion["operation"] == "lower":
-                    move = update.motion
-                    if move["kind"] == "plunge" and move["curve"]["start"][:2] != move["curve"]["end"][:2]:
-                        ways.append((move["curve"]["start"], move["curve"]["end"]))
-        self.assertTrue(ways)
-        self.assertLess(max(a[2] for a, _ in ways), -5)
-        self.assertLess(length(ways), 140)
+        levels = camlib.Waterline(
+            "levels",
+            ball(2),
+            boss,
+            floor_z_mm=-13,
+            top_z_mm=-6,
+            bottom_z_mm=-10,
+            stepdown_mm=1,
+            clearance_z_mm=30,
+            entry=camlib.RampEntry(3),
+            **COMMON,
+        )
+        moves = run(levels, (-14, -13, -15), (14, 13, 0))[0]
+        ways = [(m["curve"]["start"], m["curve"]["end"]) for m in moves if m["kind"] == "plunge"]
+        ways = [(a, b) for a, b in ways if a[:2] != b[:2]]
+        # From the block's top once, 6 mm at 3 degrees, and then about a level's step each time.
+        self.assertGreater(length(ways), 110)
+        self.assertLess(length(ways), 400)
 
 
 class WaterlineInARoundedSlotTest(unittest.TestCase):

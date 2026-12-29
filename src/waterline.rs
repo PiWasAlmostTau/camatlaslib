@@ -1150,10 +1150,6 @@ pub struct WaterlinePlan {
     op: WaterlineOperation,
     spec: StockSpec,
     surface: PreparedSurface,
-    /// Ball end mills: the part's highest point over a stock cell, to tell
-    /// stock from the part standing there (`at_size`), and its scratch.
-    part: Option<crate::flat::Index>,
-    part_scratch: std::cell::RefCell<(Vec<u32>, u32)>,
     /// The surface cut to a containment's window, for the levels' contours
     /// only (#669); everything else is proven on `surface`.
     contour_surface: Option<PreparedSurface>,
@@ -1307,6 +1303,23 @@ fn rotate_loop(edges: &mut Vec<Stroke>, s: f64) {
         }
         acc += l;
     }
+}
+/// How many passes above a level are asked what they took: of its stack, and
+/// as many loops that ran right round.
+const PASSES_ABOVE: usize = 4;
+/// The box of `edges` with `margin` around it: least X and Y, greatest X and Y.
+fn strokes_box(edges: &[Stroke], margin: f64) -> [f64; 4] {
+    let mut b = [f64::INFINITY, f64::INFINITY, -f64::INFINITY, -f64::INFINITY];
+    for p in edges.iter().flat_map(|e| [e.a, e.b]) {
+        for k in 0..2 {
+            b[k] = b[k].min(p[k] - margin);
+            b[k + 2] = b[k + 2].max(p[k] + margin);
+        }
+    }
+    b
+}
+fn boxes_meet(a: &[f64; 4], b: &[f64; 4]) -> bool {
+    (0..2).all(|k| a[k] <= b[k + 2] && b[k] <= a[k + 2])
 }
 /// How far out (in cutter radii) a loop's side entry is searched.
 const SIDE_ENTRY_REACH_RADII: f64 = 4.;
@@ -1798,6 +1811,22 @@ struct BallLink {
 }
 
 impl BallLink {
+    /// How far from `x` the ball's axis passes and the height of its tip
+    /// there; None where the lap after the link reaches as deep.
+    fn over(&self, x: [f64; 2]) -> Option<(f64, f64)> {
+        let [ax, ay, z] = self.start;
+        let t = (self.unit[0] * (x[0] - ax) + self.unit[1] * (x[1] - ay)).clamp(0., self.length);
+        let d = (x[0] - ax - t * self.unit[0]).hypot(x[1] - ay - t * self.unit[1]);
+        let r = self.radius;
+        let face = |d: f64| r - ((r - d) * (r + d)).max(0.).sqrt();
+        if let Some([px, py, pz]) = self.lap {
+            let lap = (x[0] - px).hypot(x[1] - py);
+            if lap < r && pz + face(lap) <= z + face(d) {
+                return None;
+            }
+        }
+        Some((d, z))
+    }
     fn cell_depth(&self, c: [f64; 2], half: [f64; 2], height: f64, guard: f64, depth: u8) -> f64 {
         let [hx, hy] = half;
         let [ux, uy] = self.unit;
@@ -2530,22 +2559,10 @@ impl WaterlinePlan {
                 surface_facets: op.surface.triangles.len(),
             }),
         };
-        let part = match flat_target {
-            Some(_) => None,
-            None => Some(crate::flat::Index::new(
-                &op.surface,
-                op.bottom_z_mm,
-                radius,
-                cancel,
-            )?),
-        };
-        let part_scratch = (vec![0u32; part.as_ref().map_or(0, |p| p.len())], 0u32);
         Ok(Self {
             op,
             spec: spec.clone(),
             surface,
-            part,
-            part_scratch: std::cell::RefCell::new(part_scratch),
             contour_surface,
             radius,
             inflated,
@@ -3012,6 +3029,9 @@ impl WaterlinePlan {
                 let tolerance = self.op.tolerance_mm;
                 // The main level above, for the contacts that jump (below).
                 let gap = self.schedule[self.slot].ramp_from.map(|above| above - z);
+                let ring_length: f64 = (ring.iter().zip(ring.iter().cycle().skip(1)))
+                    .map(|(a, b)| metallic::hypot(b[0] - a[0], b[1] - a[1]))
+                    .sum();
                 // `scallop`: also the in-between level's own rule; without
                 // it, only what the slope and region limits allow.
                 let mut keep = |p: [f64; 2], scallop: bool| -> Result<bool, String> {
@@ -3050,12 +3070,41 @@ impl WaterlinePlan {
                                 let Some(above) = contact(gap, gap / lo.tan())? else {
                                     return Ok(false);
                                 };
-                                let [x, y, z] =
-                                    std::array::from_fn(|k| above.point[k] - here.point[k]);
-                                let apart = metallic::hypot(metallic::hypot(x, y), z);
-                                return Ok(above.angles.1 >= lo - 1e-9
-                                    && above.angles.0 <= hi + 1e-9
-                                    && apart > 2. * gap / lo.sin());
+                                let apart = |a: &SampleContact, b: &SampleContact| {
+                                    let [x, y, z] =
+                                        std::array::from_fn(|k| a.point[k] - b.point[k]);
+                                    metallic::hypot(metallic::hypot(x, y), z)
+                                };
+                                let far = 2. * gap / lo.sin();
+                                let steep = |c: &SampleContact| {
+                                    c.angles.1 >= lo - 1e-9 && c.angles.0 <= hi + 1e-9
+                                };
+                                if ring_length < inflated
+                                    || !steep(&above)
+                                    || apart(&above, &here) <= far
+                                {
+                                    return Ok(false);
+                                }
+                                // In a sharp corner the contact jumps too, but
+                                // over nothing the ball can reach: in between
+                                // it touches the one side or the other.
+                                let (mut low, mut high) = (0., gap);
+                                for _ in 0..6 {
+                                    let middle = 0.5 * (low + high);
+                                    let Some(c) = contact(middle, middle / lo.tan())? else {
+                                        return Ok(false);
+                                    };
+                                    let (up, down) = (apart(&c, &above), apart(&c, &here));
+                                    if up.min(down) > gap / lo.sin() {
+                                        return Ok(steep(&c));
+                                    }
+                                    if up < down {
+                                        high = middle;
+                                    } else {
+                                        low = middle;
+                                    }
+                                }
+                                return Ok(false);
                             }
                         }
                     }
@@ -3217,6 +3266,7 @@ impl WaterlinePlan {
         loops: &mut [Vec<Stroke>],
         z: f64,
         plunge_z: f64,
+        cut: &[(Vec<Stroke>, f64)],
         cancel: &impl CancelSignal,
     ) -> Result<Entries, String> {
         let step = (self.radius / 2.).max(1.);
@@ -3277,13 +3327,20 @@ impl WaterlinePlan {
                 continue;
             }
             // No clear side entry anywhere on the loop: enter on a ramp
-            // along the loop itself (#46). The lowest height the ball at the
-            // loop start stands clear of the stock at, at most the feed
-            // height; the plunge there is in air and the ramp descends from
-            // it to the level. A finished wall beside the loop is not stock:
-            // the plunge is proven clear of it. Counted as stock, every level
-            // of a deep wall ramps down from the wall's top again.
-            let top = self.clear_height(stock, [start[0], start[1]], z, cancel)?;
+            // along the loop itself (#46). The height the stock under the
+            // ball at the loop start is clear at, at most the feed height,
+            // or lower where the passes above have cleared the loop; the
+            // plunge there is in air and the ramp descends from it to the
+            // level.
+            let mut top = stock.top_under_disk([start[0], start[1]], self.radius);
+            if !cut.is_empty() {
+                let clear = self.clear_height(stock, edges, z, top, cut, cancel)?;
+                // Too short a run ramps on along its contour, past what is
+                // judged here.
+                if loop_is_closed(edges) || clear <= z || self.run_ramp_fits(edges, clear - z) {
+                    top = clear;
+                }
+            }
             let feed = self.op.settings().heights.feed;
             if top > feed + self.op.tolerance_mm {
                 return Err(format!(
@@ -3349,6 +3406,7 @@ impl WaterlinePlan {
                     start,
                     None,
                     self.op.tolerance_mm,
+                    &[],
                     cancel,
                 )? > self.op.tolerance_mm
                 {
@@ -3709,6 +3767,24 @@ impl WaterlinePlan {
         let ramp_feed = Some(self.ramp_entry.feed_mm_min.unwrap_or(self.op.plunge_mm_min));
         let stack = &e.stacks[s];
         let mut refused = [0; 4];
+        // Passes just above this one, cut already: the stock grid can't tell
+        // what they took right beside a wall (`cell_met`). The last ones of
+        // its stack, and the lowest loops that ran right round.
+        let mut cut: Vec<usize> =
+            stack.pieces[stack.next.saturating_sub(PASSES_ABOVE)..stack.next].to_vec();
+        let near = strokes_box(&piece.strokes, self.radius);
+        let mut round: Vec<usize> = (e.stacks.iter())
+            .flat_map(|s| &s.pieces[..s.next])
+            .copied()
+            .filter(|&q| e.pieces[q].closed && !cut.contains(&q))
+            .filter(|&q| boxes_meet(&near, &strokes_box(&e.pieces[q].strokes, self.radius)))
+            .collect();
+        round.sort_by(|&a, &b| e.pieces[a].z.total_cmp(&e.pieces[b].z).then(b.cmp(&a)));
+        cut.extend(round.into_iter().take(PASSES_ABOVE));
+        let cut: Vec<(Vec<Stroke>, f64)> = cut
+            .into_iter()
+            .map(|q| (e.pieces[q].strokes.clone(), e.pieces[q].z))
+            .collect();
         let above = (stack.next > 0)
             .then(|| stack.pieces[stack.next - 1])
             .filter(|&q| e.last == Some(q) && e.current == Some(s))
@@ -3833,6 +3909,7 @@ impl WaterlinePlan {
                         [b[0], b[1]],
                         Some([p[0], p[1], z]),
                         bound + self.op.tolerance_mm,
+                        &cut,
                         cancel,
                     )?);
                 }
@@ -3881,8 +3958,14 @@ impl WaterlinePlan {
         }
         let travel = moves.last().map_or(self.position, |m| m.0.end());
         let mut strokes = piece.strokes.clone();
-        let (points, helix, moved, helical) =
-            self.entries(stock, std::slice::from_mut(&mut strokes), z, z, cancel)?;
+        let (points, helix, moved, helical) = self.entries(
+            stock,
+            std::slice::from_mut(&mut strokes),
+            z,
+            z,
+            &cut,
+            cancel,
+        )?;
         let start = strokes[0].curve(z).start();
         let entry = points[0].unwrap_or([start[0], start[1]]);
         let entry_z = helix[0].unwrap_or(z);
@@ -4289,55 +4372,146 @@ impl WaterlinePlan {
         Ok(())
     }
 
-    /// Whether the cell about `c` holds no stock above the part: its upper
-    /// bound is no higher than the part's highest point within the cell (its
-    /// circumscribed disk), the stock to leave and a tolerance on it.
-    fn at_size(&self, stock: &Stock, c: [f64; 2], upper: f64) -> bool {
-        let Some(part) = &self.part else {
-            return false;
-        };
-        let [wx, wy] = stock.cell_widths_mm();
-        let mut scratch = self.part_scratch.borrow_mut();
-        let (seen, stamp) = &mut *scratch;
-        let leave = self
-            .op
-            .stock_to_leave_mm
-            .min(self.op.axial_stock_to_leave_mm.unwrap_or(f64::INFINITY));
-        upper
-            <= part.max_height(c, c, 0.5 * wx.hypot(wy), seen, stamp) + leave + self.op.tolerance_mm
+    /// The lowest height the ball's tip can come down to with its axis `d`
+    /// from the point `x` and meet no stock there: stock up to `upper`, or
+    /// only up to what the passes `cut` left of it. Where such a pass runs no
+    /// further from `x` than the axis does (within `slack`, what two contours
+    /// wander from the wall by), the ball at that pass's height has already
+    /// been over `x`. The second value: whether a pass has been there.
+    fn clear_tip(
+        &self,
+        x: [f64; 2],
+        d: f64,
+        upper: f64,
+        cut: &[(Vec<Stroke>, f64)],
+    ) -> (f64, bool) {
+        let r = self.radius;
+        let face = |d: f64| r - ((r - d) * (r + d)).max(0.).sqrt();
+        let slack = 2. * self.op.contour_error_mm + self.op.tolerance_mm;
+        let mut tip = upper - face(d);
+        let mut met = false;
+        for (strokes, z) in cut {
+            let far = strokes
+                .iter()
+                .map(|s| crate::deburr::stroke_distance(x, s))
+                .fold(f64::INFINITY, f64::min);
+            if far <= d + slack {
+                tip = tip.min(*z);
+                met = true;
+            } else if far < r {
+                tip = tip.min(z + face(far) - face(d));
+                met = true;
+            }
+        }
+        (tip, met)
     }
 
-    /// The lowest height, `z` or above, the ball's tip can plunge to at `p`
-    /// without touching stock: every cell its disk can touch taken at its
-    /// upper bound and its nearest point to the axis, but for the cells the
-    /// part itself fills (`at_size`).
+    /// The passes `cut` that reach the cell about `center`.
+    fn passes_over(
+        &self,
+        center: [f64; 2],
+        half: [f64; 2],
+        cut: &[(Vec<Stroke>, f64)],
+    ) -> Vec<(Vec<Stroke>, f64)> {
+        let reach = self.radius + 2. * half[0].hypot(half[1]);
+        cut.iter()
+            .map(|(strokes, z)| {
+                let near = |s: &&Stroke| crate::deburr::stroke_distance(center, s) <= reach;
+                (strokes.iter().filter(near).copied().collect(), *z)
+            })
+            .filter(|(strokes, _): &(Vec<Stroke>, f64)| !strokes.is_empty())
+            .collect()
+    }
+
+    /// The most stock a cell holds, judged on a grid of points in it: over
+    /// the points within the ball, `at` gives the axis's distance and the
+    /// height its tip passes at (None: nothing to meet). `None` where a point
+    /// is one no pass in `cut` has been over: only the cell's bound holds.
+    ///
+    /// A cell across the edge of a wall keeps the wall's top as its bound
+    /// whatever is cut beside the wall, so the bound alone would have the
+    /// ball meet a finished wall's full height at every level.
+    fn cell_met(
+        &self,
+        center: [f64; 2],
+        half: [f64; 2],
+        upper: f64,
+        cut: &[(Vec<Stroke>, f64)],
+        at: impl Fn([f64; 2]) -> Option<(f64, f64)>,
+    ) -> Option<f64> {
+        let cut = self.passes_over(center, half, cut);
+        if cut.is_empty() {
+            return None;
+        }
+        let count = half.map(|h| ((2. * h / (self.radius / 20.)).ceil() as usize).clamp(4, 32));
+        let mut worst = 0f64;
+        for i in 0..=count[0] {
+            for j in 0..=count[1] {
+                let x = [
+                    center[0] + half[0] * (2. * i as f64 / count[0] as f64 - 1.),
+                    center[1] + half[1] * (2. * j as f64 / count[1] as f64 - 1.),
+                ];
+                let Some((d, z)) = at(x) else { continue };
+                if d >= self.radius {
+                    continue;
+                }
+                let (tip, met) = self.clear_tip(x, d, upper, &cut);
+                if !met {
+                    return None;
+                }
+                worst = worst.max(tip - z);
+            }
+        }
+        Some(worst)
+    }
+
+    /// The lowest height, `z` or above, a ramp down to `z` along `edges` can
+    /// start at: the ball stands clear of the stock there all along them,
+    /// going by what the passes `cut` have left; never above `top`. (Judged
+    /// at the start alone, the ramp and the lap after it could run into stock
+    /// standing further along at their full depth.)
     fn clear_height(
         &self,
         stock: &Stock,
-        p: [f64; 2],
+        edges: &[Stroke],
         z: f64,
+        top: f64,
+        cut: &[(Vec<Stroke>, f64)],
         cancel: &impl CancelSignal,
     ) -> Result<f64, String> {
         let r = self.radius;
-        let widths = stock.cell_widths_mm();
+        let half = stock.cell_widths_mm().map(|w| w / 2.);
         let mut clear = z;
-        self.visit_ball_cells(stock, p, p, cancel, |center, heights, guard| {
-            let near: [f64; 2] =
-                std::array::from_fn(|k| ((center[k] - p[k]).abs() - widths[k] / 2.).max(0.));
-            let d = (near[0].hypot(near[1]) - guard).max(0.);
-            if d < r {
-                let tip = heights.upper_mm - (r - ((r - d) * (r + d)).sqrt()) + guard;
-                if tip > clear && !self.at_size(stock, center, heights.upper_mm) {
-                    clear = tip;
+        for e in edges {
+            let steps = (stroke_length(e) / (r / 4.)).ceil().max(1.) as usize;
+            for k in 0..steps {
+                let p = crate::profiles::stroke_point(e, k as f64 / steps as f64);
+                self.visit_ball_cells(stock, p, p, cancel, |center, heights, guard| {
+                    let near: [f64; 2] =
+                        std::array::from_fn(|k| ((center[k] - p[k]).abs() - half[k]).max(0.));
+                    let d = (near[0].hypot(near[1]) - guard).max(0.);
+                    if d >= r || clear >= top {
+                        return;
+                    }
+                    let tip = heights.upper_mm - (r - ((r - d) * (r + d)).sqrt()) + guard;
+                    if tip <= clear {
+                        return;
+                    }
+                    let met = self.cell_met(center, half, heights.upper_mm, cut, |x| {
+                        Some(((x[0] - p[0]).hypot(x[1] - p[1]), clear))
+                    });
+                    clear = met.map_or(tip, |met| tip.min(clear + met));
+                })?;
+                if clear >= top {
+                    return Ok(top);
                 }
             }
-        })?;
+        }
         Ok(clear)
     }
 
     /// Upper bound over the entire swept disk and every closed stock cell,
-    /// but for the cells the part itself fills (`at_size`): a link along a
-    /// finished wall meets no stock there, and is proven clear of the wall.
+    /// less what the passes `cut` are known to have taken (`cell_met`).
     /// Projection on any unit axis gives a lower bound on the distance of
     /// two convex sets. Use the two grid axes and the segment normal; at
     /// the ends also enclose the cell in its circumdisk. In particular a
@@ -4349,6 +4523,7 @@ impl WaterlinePlan {
         b: [f64; 2],
         lap: Option<Vec3>,
         limit: f64,
+        cut: &[(Vec<Stroke>, f64)],
         cancel: &impl CancelSignal,
     ) -> Result<f64, String> {
         let dx = b[0] - a[0];
@@ -4370,10 +4545,14 @@ impl WaterlinePlan {
         let mut worst = 0f64;
         self.visit_ball_cells(stock, [a[0], a[1]], b, cancel, |center, height, guard| {
             if worst <= limit && height.upper_mm > a[2] + worst - guard {
-                let depth = link.cell_depth(center, half, height.upper_mm, guard, 5);
-                if depth > worst && !self.at_size(stock, center, height.upper_mm) {
-                    worst = depth;
+                let mut depth = link.cell_depth(center, half, height.upper_mm, guard, 5);
+                if depth > limit
+                    && let Some(met) =
+                        self.cell_met(center, half, height.upper_mm, cut, |x| link.over(x))
+                {
+                    depth = depth.min(met);
                 }
+                worst = worst.max(depth);
             }
         })?;
         Ok(worst)
@@ -5824,7 +6003,7 @@ mod entry_tests {
         // 1.9 mm from the centreline of the 2 mm ball. At the closest
         // point the ball is below Z5 and the cell is solid up to Z6.
         let rim = plan
-            .stock_met(&stock, [18.1, 4., 3.], [18.1, 10.], None, 1., &cancel)
+            .stock_met(&stock, [18.1, 4., 3.], [18.1, 10.], None, 1., &[], &cancel)
             .unwrap();
         assert!(
             rim >= 1.,
@@ -5842,19 +6021,26 @@ mod entry_tests {
     }
 
     #[test]
-    fn a_finished_wall_is_no_stock_to_come_down_through() {
-        // The wall's cells stand at Z6, as high as the part under them; the
-        // cell at (20.2, 8.2) stands as high over nothing of the part.
+    fn only_what_a_pass_above_took_is_no_stock_to_come_down_through() {
+        // Stock at Z6 over X15.2 to 15.6 along the whole block. A pass at
+        // Z3.5 along X17.4 took it from X15.4 on: its cells still say Z6.
         let cancel = AtomicBool::new(false);
-        let (plan, stock) = stock_with_wall_and_isolated_cell(6.);
-        let clear = |p| plan.clear_height(&stock, p, 3., &cancel).unwrap();
-        assert_eq!(clear([14., 8.2]), 3.);
-        let beside = clear([19., 8.2]);
-        assert!((5. ..6.).contains(&beside), "{beside}");
-        let along = plan
-            .stock_met(&stock, [14., 7.5, 3.], [14., 8.7], None, 1., &cancel)
-            .unwrap();
-        assert_eq!(along, 0.);
+        let (plan, stock) = stock_with_wall_and_isolated_cell(2.);
+        let (r, along) = (plan.radius, |x: f64| Stroke::line([x, 6.], [x, 7.]));
+        assert_eq!(r, 2.);
+        let above = |x: f64| vec![(vec![Stroke::line([x, 0.], [x, 20.])], 3.5)];
+        let clear = |x: f64, cut: &[(Vec<Stroke>, f64)]| {
+            plan.clear_height(&stock, &[along(x)], 3., 6., cut, &cancel)
+                .unwrap()
+        };
+        assert!(clear(17.4, &[]) > 4., "{}", clear(17.4, &[]));
+        assert_eq!(clear(17.4, &above(17.4)), 3.5);
+        // Nearer the wall there is stock that pass has not been over.
+        assert!(
+            clear(17.2, &above(17.4)) > 4.,
+            "{}",
+            clear(17.2, &above(17.4))
+        );
     }
 
     #[test]
@@ -5871,7 +6057,9 @@ mod entry_tests {
             Stroke::line(x, s0),
         ]];
         let z = 3.;
-        let (points, _, moved, _) = plan.entries(&stock, &mut loops, z, z, &cancel).unwrap();
+        let (points, _, moved, _) = plan
+            .entries(&stock, &mut loops, z, z, &[], &cancel)
+            .unwrap();
         let p = points[0].expect("a side entry at a moved start");
         assert_eq!(moved, 1, "the start moved");
         let start = loops[0][0].a;
@@ -5882,6 +6070,7 @@ mod entry_tests {
                 start,
                 None,
                 plan.op.tolerance_mm,
+                &[],
                 &cancel,
             )
             .unwrap();
