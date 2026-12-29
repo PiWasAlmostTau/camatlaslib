@@ -3791,9 +3791,19 @@ fn link(
                 if cancel.is_cancelled() {
                     return Err("geodesic planning cancelled".into());
                 }
-                if splice(&mut out, &piece, SPLICED_STEPOVERS * stepover, |a, b| {
-                    down_link(a, b, work)
-                })? {
+                // From a pass so near, to a fill whose end the ball does
+                // not touch the surface at (it rests on what is beside
+                // it), there is nothing to cross.
+                let beside = |a: [f64; 2], b: [f64; 2]| {
+                    metallic::hypot(b[0] - a[0], b[1] - a[1]) <= stepover / 4.
+                };
+                if splice(
+                    &mut out,
+                    &piece,
+                    SPLICED_STEPOVERS * stepover,
+                    2. * stepover,
+                    |a, b| Ok(beside(a, b) || down_link(a, b, work)?),
+                )? {
                     down += 1;
                 } else {
                     left.push((k, piece));
@@ -3841,8 +3851,11 @@ fn link(
 /// The longest fill pass cut out and back rather than entered and left on its
 /// own, in stepovers.
 const SPLICED_STEPOVERS: f64 = 40.;
+/// The places on the passes a way to a fill pass is looked for from, at most.
+const TRIED: usize = 32;
 
-/// Cut `piece` from the nearest point of a path in `paths` to an end of it:
+/// Cut `piece` from the nearest point of a path in `paths` to an end of it,
+/// at most `reach` away, or the nearest `joined` allows:
 /// out along it, and back straight where `joined` says that stays down, or
 /// the way it came. False, with nothing changed, where it is longer than
 /// `most` or the way to it does not stay down.
@@ -3850,6 +3863,7 @@ fn splice(
     paths: &mut [Vec<[f64; 2]>],
     piece: &[[f64; 2]],
     most: f64,
+    reach: f64,
     mut joined: impl FnMut([f64; 2], [f64; 2]) -> Result<bool, String>,
 ) -> Result<bool, String> {
     let length: f64 = piece
@@ -3859,9 +3873,10 @@ fn splice(
     if piece.len() < 2 || length > most {
         return Ok(false);
     }
-    // The nearest point: its distance, path, segment and place, and whether
-    // it is nearest the piece's end.
-    let mut best: Option<(f64, usize, usize, [f64; 2], bool)> = None;
+    // The nearest point of every side within reach, nearest first: its
+    // distance, path, segment and place, and whether it is nearest the
+    // piece's end.
+    let mut near: Vec<(f64, usize, usize, [f64; 2], bool)> = vec![];
     for (end, q) in [(false, piece[0]), (true, piece[piece.len() - 1])] {
         for (i, path) in paths.iter().enumerate() {
             for (j, w) in path.windows(2).enumerate() {
@@ -3874,21 +3889,48 @@ fn splice(
                     0.
                 };
                 let d = metallic::hypot(v[0] - t * u[0], v[1] - t * u[1]);
-                if best.is_none_or(|b| d < b.0) {
-                    best = Some((d, i, j, [w[0][0] + t * u[0], w[0][1] + t * u[1]], end));
+                if d <= reach {
+                    near.push((d, i, j, [w[0][0] + t * u[0], w[0][1] + t * u[1]], end));
                 }
             }
         }
     }
-    let Some((_, i, j, at, end)) = best else {
+    near.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then((a.4, a.1, a.2).cmp(&(b.4, b.1, b.2)))
+    });
+    // The way to the nearest may cross what the ball does not reach (the
+    // corner the piece fills), and to another place on the same pass not.
+    // Places by one that was tried are not tried again.
+    let mut tried: Vec<([f64; 2], bool)> = vec![];
+    let mut found = None;
+    for (_, i, j, at, end) in near {
+        let apart = |p: [f64; 2]| metallic::hypot(p[0] - at[0], p[1] - at[1]) >= reach / 16.;
+        if !tried.iter().all(|&(p, e)| e != end || apart(p)) {
+            continue;
+        }
+        if tried.len() == TRIED {
+            break;
+        }
+        tried.push((at, end));
+        if joined(
+            at,
+            if end {
+                piece[piece.len() - 1]
+            } else {
+                piece[0]
+            },
+        )? {
+            found = Some((i, j, at, end));
+            break;
+        }
+    }
+    let Some((i, j, at, end)) = found else {
         return Ok(false);
     };
     let mut way = piece.to_vec();
     if end {
         way.reverse();
-    }
-    if !joined(at, way[0])? {
-        return Ok(false);
     }
     if !joined(way[way.len() - 1], at)? {
         way.extend(piece_back(&way));
@@ -4768,10 +4810,10 @@ mod tests {
         let fill = vec![[4., 5.], [4., 3.], [4., 1.]];
         let near = |a: [f64; 2], b: [f64; 2]| Ok((a[0] - b[0]).hypot(a[1] - b[1]) < 1.5);
         let mut paths = vec![ring.clone()];
-        assert!(!splice(&mut paths, &fill, 3., near).unwrap());
-        assert!(!splice(&mut paths, &fill, 9., |_, _| Ok(false)).unwrap());
+        assert!(!splice(&mut paths, &fill, 3., 9., near).unwrap());
+        assert!(!splice(&mut paths, &fill, 9., 9., |_, _| Ok(false)).unwrap());
         assert_eq!(paths[0], ring);
-        assert!(splice(&mut paths, &fill, 9., near).unwrap());
+        assert!(splice(&mut paths, &fill, 9., 9., near).unwrap());
         assert_eq!(
             paths[0],
             [
@@ -4787,6 +4829,16 @@ mod tests {
                 [10., 10.]
             ]
         );
+        // The way to the nearest place is barred: another one is found.
+        let mut paths = vec![ring.clone()];
+        let past = |a: [f64; 2], b: [f64; 2]| Ok(a[0] > 4.5 && near(a, b)?);
+        assert!(!splice(&mut paths, &fill, 9., 9., past).unwrap());
+        paths[0].insert(1, [4.6, 0.]);
+        assert!(splice(&mut paths, &fill, 9., 9., past).unwrap());
+        assert_eq!(paths[0][2..5], [[4.6, 0.], [4., 1.], [4., 3.]]);
+        // Nor is one looked for farther than the reach.
+        let mut paths = vec![ring];
+        assert!(!splice(&mut paths, &fill, 9., 0.9, near).unwrap());
     }
 
     #[test]

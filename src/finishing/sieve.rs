@@ -37,6 +37,22 @@ pub(super) struct Sieve<'a> {
     pub(super) inflated: f64,
     pub(super) spacing: f64,
 }
+/// A point of a pass, and how far to either side of it is its own to judge.
+type Sample = ([f64; 2], [[f64; 2]; 2]);
+/// The samples of `pass` added to `samples`. (Every vertex is one: the way to
+/// the next is straight.)
+fn sample_ways(pass: &[[f64; 2]], spacing: f64, samples: &mut Vec<Sample>) -> Result<(), String> {
+    let first = samples.len();
+    each_sample(pass, spacing, |p, _| {
+        let mut way = p;
+        if let Some(before) = samples[first..].last_mut() {
+            let half = [(before.0[0] + p[0]) / 2., (before.0[1] + p[1]) / 2.];
+            (before.1[1], way) = (half, half);
+        }
+        samples.push((p, [way, p]));
+        Ok(())
+    })
+}
 /// Reasons found for the samples of some passes, in order, and the refusal the
 /// sample after the last of them met.
 struct Judged {
@@ -65,9 +81,15 @@ impl Sieve<'_> {
     /// Why the sample at `p` is left out, or None. `slope`: false for the
     /// passes along the slope limit itself. `near`: the facet the ball last
     /// rested on (`PreparedSurface::contact_near`).
+    ///
+    /// `ways`: the pass goes straight from `p` to each of these, no farther
+    /// than half a spacing. Where the limits are nearer than that, the way
+    /// itself decides; without them the sample is left out.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn reason(
         &self,
         p: [f64; 2],
+        ways: &[[f64; 2]],
         slope: bool,
         near: &mut Option<usize>,
         scratch: &Scratch,
@@ -84,10 +106,8 @@ impl Sieve<'_> {
             if !engaged(tip) {
                 return Ok(Some(REST));
             }
-            return self.limits.map_or(Ok(None), |l| {
-                margin(l, self.contain_by, p, p, tip - self.spacing)
-                    .map(|m| (m < self.spacing / 2.).then_some(LIMITS))
-            });
+            let outside = self.outside_at(p, p, tip, &[], *near, work, cancel)?;
+            return Ok(outside.then_some(LIMITS));
         }
         let here = self
             .surface
@@ -103,16 +123,106 @@ impl Sieve<'_> {
                 return Ok(Some(SLOPE));
             }
         }
-        // The cutter disk here, and to the next sample (half a spacing either
-        // way), is inside the limits; its tip may dip up to a spacing lower
-        // between samples.
-        if let Some(l) = self.limits {
-            let tip = here.center_z - self.radius - self.spacing;
-            if margin(l, self.contain_by, p, here.contact_xy(p), tip)? < self.spacing / 2. {
-                return Ok(Some(LIMITS));
+        let (touch, tip) = (here.contact_xy(p), here.center_z - self.radius);
+        let outside = self.outside_at(p, touch, tip, ways, *near, work, cancel)?;
+        Ok(outside.then_some(LIMITS))
+    }
+    /// Whether the limits leave out the sample at `p`, whatever else does: for
+    /// a link, which may cross what needs no cut but not the limits.
+    pub(super) fn outside(
+        &self,
+        p: [f64; 2],
+        ways: &[[f64; 2]],
+        near: Option<usize>,
+        scratch: &Scratch,
+        work: &mut SurfaceWork,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        if self.limits.is_none() {
+            return Ok(false);
+        }
+        if let Some(f) = self.flat {
+            return self.outside_at(p, p, f.tip(p, scratch), &[], near, work, cancel);
+        }
+        let here = self
+            .surface
+            .contact_near(p, self.inflated, near, work, cancel)?;
+        let (touch, tip) = (here.contact_xy(p), here.center_z - self.radius);
+        self.outside_at(p, touch, tip, ways, near, work, cancel)
+    }
+    /// `outside`, for a tool that touches at `touch` with its tip at `tip`.
+    ///
+    /// The cutter disk here, and to the next sample (half a spacing either
+    /// way), is inside the limits; its tip may dip up to a spacing lower
+    /// between samples.
+    #[allow(clippy::too_many_arguments)]
+    fn outside_at(
+        &self,
+        p: [f64; 2],
+        touch: [f64; 2],
+        tip: f64,
+        ways: &[[f64; 2]],
+        near: Option<usize>,
+        work: &mut SurfaceWork,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        let Some(l) = self.limits else {
+            return Ok(false);
+        };
+        let room = margin(l, self.contain_by, p, touch, tip - self.spacing)?;
+        if room >= self.spacing / 2. {
+            return Ok(false);
+        }
+        // (The contact point does not move with the cutter.)
+        if ways.is_empty() || room <= 0. || self.contain_by == ContainBy::Contact {
+            return Ok(true);
+        }
+        for &q in ways {
+            if !self.way_inside(l, (p, tip), q, near, work, cancel)? {
+                return Ok(true);
             }
         }
-        Ok(None)
+        Ok(false)
+    }
+    /// Whether the cutter stays inside the limits all the way from `a` to
+    /// `b`: a point with room for half a piece's length holds the piece, and
+    /// a piece without it is halved, down to a 64th of a spacing.
+    ///
+    /// A ring that follows the edge of the allowed area at less than half a
+    /// spacing came apart into pieces that way inside it, each entered on its
+    /// own.
+    fn way_inside(
+        &self,
+        l: &crate::limits::PreparedLimits,
+        a: ([f64; 2], f64),
+        b: [f64; 2],
+        near: Option<usize>,
+        work: &mut SurfaceWork,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        // Each place with its tip: a piece is as low as the lowest of three.
+        let mut tip = |p| -> Result<f64, String> {
+            let here = self
+                .surface
+                .contact_near(p, self.inflated, near, work, cancel)?;
+            Ok(here.center_z - self.radius)
+        };
+        let mut pieces = vec![(a, (b, tip(b)?))];
+        while let Some((a, b)) = pieces.pop() {
+            let half = (b.0[0] - a.0[0]).hypot(b.0[1] - a.0[1]) / 2.;
+            let mid = [(a.0[0] + b.0[0]) / 2., (a.0[1] + b.0[1]) / 2.];
+            let mid = (mid, tip(mid)?);
+            let low = a.1.min(b.1).min(mid.1) - self.spacing;
+            let room = margin(l, self.contain_by, mid.0, mid.0, low)?;
+            if room >= half {
+                continue;
+            }
+            if room <= 0. || half < self.spacing / 128. {
+                return Ok(false);
+            }
+            pieces.extend([(a, mid), (mid, b)]);
+        }
+        Ok(true)
     }
     /// The runs of `passes` within the limits, and what was left out for each
     /// reason.
@@ -131,12 +241,9 @@ impl Sieve<'_> {
             reasons: vec![],
             refusal: None,
         };
-        let mut samples: Vec<[f64; 2]> = vec![];
+        let mut samples: Vec<Sample> = vec![];
         for (i, pass) in passes.iter().enumerate() {
-            each_sample(pass, self.spacing, |p, _| {
-                samples.push(p);
-                Ok(())
-            })?;
+            sample_ways(pass, self.spacing, &mut samples)?;
             if samples.len() < BATCH && i + 1 < passes.len() {
                 continue;
             }
@@ -170,7 +277,7 @@ impl Sieve<'_> {
     }
     fn judge(
         &self,
-        samples: &[[f64; 2]],
+        samples: &[Sample],
         slope: bool,
         stop: &dyn CancelSignal,
     ) -> Result<(Judged, SurfaceWork), String> {
@@ -183,8 +290,8 @@ impl Sieve<'_> {
         };
         for run in samples.chunks(LIFT_RUN) {
             let mut near = None;
-            for p in run {
-                match self.reason(*p, slope, &mut near, &scratch, &mut work, &stop) {
+            for (p, ways) in run {
+                match self.reason(*p, ways, slope, &mut near, &scratch, &mut work, &stop) {
                     Ok(reason) => judged.reasons.push(reason.map(|why| why as u8)),
                     Err(e) if stop() => return Err(e),
                     Err(e) => {
@@ -228,9 +335,10 @@ mod tests {
 
     /// The runs and what is left out, against the rule put sample by sample
     /// with every contact looked for from nothing: a sample is kept where the
-    /// contact angle is within 5 to 40 degrees, the contact (or the centre, or
-    /// the cutter) is a half spacing inside a 30 mm square and the cutter a
-    /// half spacing outside a 6 mm one standing to Z12.
+    /// contact angle is within 5 to 40 degrees, and the contact (or the centre,
+    /// or the cutter) is inside a 30 mm square, and the cutter outside a 6 mm
+    /// one standing to Z12, by half a spacing, or (but for the contact) for
+    /// half a spacing either way along the row.
     #[test]
     fn shared_out_samples_are_left_out_for_the_reasons_the_rule_gives() {
         let never = || false;
@@ -293,14 +401,33 @@ mod tests {
                     if slope && !(slopes.0 - 1e-9..=slopes.1 + 1e-9).contains(&angle) {
                         return Ok(Some(SLOPE));
                     }
-                    let tip = here.center_z - radius - spacing;
-                    let avoid = limits.avoid_margin(p, tip)?;
-                    let inside = match contain_by {
-                        ContainBy::Cutter => limits.margin(p, tip, true)?,
-                        ContainBy::Center => limits.contain_point_margin(p)?,
-                        ContainBy::Contact => limits.contain_point_margin(here.contact_xy(p))?,
+                    let room = |x: f64| -> Result<f64, String> {
+                        let p = [x, p[1]];
+                        let here =
+                            surface.contact(p, inflated, &mut SurfaceWork::default(), &never)?;
+                        let tip = here.center_z - radius - spacing;
+                        let inside = match contain_by {
+                            ContainBy::Cutter => limits.margin(p, tip, true)?,
+                            ContainBy::Center => limits.contain_point_margin(p)?,
+                            ContainBy::Contact => {
+                                limits.contain_point_margin(here.contact_xy(p))?
+                            }
+                        };
+                        Ok(limits.avoid_margin(p, tip)?.min(inside))
                     };
-                    Ok((avoid.min(inside) < spacing / 2.).then_some(LIMITS))
+                    if room(p[0])? >= spacing / 2. {
+                        return Ok(None);
+                    }
+                    if contain_by == ContainBy::Contact {
+                        return Ok(Some(LIMITS));
+                    }
+                    for k in -32..=32 {
+                        let x = p[0] + k as f64 / 64. * spacing;
+                        if room(x.clamp(0., 40.))? <= 0. {
+                            return Ok(Some(LIMITS));
+                        }
+                    }
+                    Ok(None)
                 })
                 .unwrap();
                 assert!(runs.len() > 10 && left[LIMITS].stretches > 10, "{left:?}");
@@ -328,5 +455,64 @@ mod tests {
                 assert!(error.contains("parallel planning cancelled"), "{error}");
             }
         }
+    }
+
+    /// A pass 0.05 mm inside the edge of the allowed area is inside it all the
+    /// way, and stays in one piece at samples 0.4 mm apart; 0.05 mm outside
+    /// nothing of it is kept, and one that crosses the edge ends there.
+    #[test]
+    fn a_pass_along_the_edge_of_the_limits_stays_whole() {
+        let never = || false;
+        let plane = SurfaceMesh {
+            version: 1,
+            units: "mm".into(),
+            triangles: vec![
+                [[0., 0., 0.], [40., 0., 0.], [40., 40., 0.]],
+                [[0., 0., 0.], [40., 40., 0.], [0., 40., 0.]],
+            ]
+            .into(),
+            surface_error_mm: 0.,
+            source: serde_json::Value::Null,
+        }
+        .prepare(0., 1e-5, &never)
+        .unwrap();
+        let limits = Limits {
+            contain: Some(square(5., 35.)),
+            avoid: vec![],
+        };
+        let limits = PreparedLimits::new(&limits, 3., 1e-5).unwrap();
+        let sieve = Sieve {
+            surface: &plane,
+            flat: None,
+            rest: None,
+            slopes: None,
+            limits: Some(&limits),
+            contain_by: ContainBy::Center,
+            radius: 3.,
+            corner: 3.,
+            inflated: 3.005,
+            spacing: 0.4,
+        };
+        let sift = |pass: Pass| {
+            let mut work = SurfaceWork::default();
+            sieve.sift(vec![pass], true, 1, &mut work, &never).unwrap()
+        };
+        let ring = |low: f64, high: f64| {
+            vec![
+                [low, low],
+                [high, low],
+                [high, high],
+                [low, high],
+                [low, low],
+            ]
+        };
+        let (runs, left) = sift(ring(5.05, 34.95));
+        assert_eq!((runs.len(), left[LIMITS].stretches), (1, 0));
+        assert_eq!(runs[0].first(), runs[0].last());
+        assert!(sift(ring(4.95, 35.05)).0.is_empty());
+        let (runs, _) = sift(vec![[20., 20.], [40., 20.]]);
+        let end = runs[0].last().unwrap()[0];
+        // (Not at 34.8: half the way to the next sample ends on the edge.)
+        assert!(runs.len() == 1 && (end - 34.4).abs() < 1e-9, "{end}");
     }
 }

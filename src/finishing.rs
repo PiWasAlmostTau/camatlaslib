@@ -22,7 +22,7 @@ use cutting::{CutState, Cutter, FlatContact, Rules, Scratch, Tally, already_ther
 pub use direction::{DirectionFigures, PassAngle, PassDirection};
 pub(crate) use geodesic::contact_paths;
 pub use patterns::{FinishPattern, GeodesicSeed};
-use sieve::{LIMITS, SLOPE, Sieve};
+use sieve::{REST, Sieve};
 /// One XY polyline of a scan pattern.
 type Pass = Vec<[f64; 2]>;
 
@@ -1059,8 +1059,10 @@ fn way_to(way: &[[f64; 2]], end: [f64; 2], tolerance: f64) -> Vec<[f64; 2]> {
 /// way between their ends, which then is a chord of the pass like any
 /// other: lifted onto the part, split where it needs it, and proven for
 /// clearance and path error with the rest. A link is made only where `open`
-/// holds at every point of it `spacing` apart (the slope limits and the
-/// machining limits hold on a link as on a pass).
+/// holds at every point of it `spacing` apart, given with the way half to
+/// the next on either side; at an end of the link one of the two is the end
+/// itself (the slope limits and the machining limits hold on a link as on a
+/// pass).
 ///
 /// `LinkOrder::NearestEitherWay` (passes that may be cut either way, in any
 /// order: the rows of a to-and-fro raster): after each pass the next is the
@@ -1083,7 +1085,7 @@ pub(crate) fn link_passes(
     within: f64,
     order: LinkOrder,
     spacing: f64,
-    mut open: impl FnMut([f64; 2]) -> Result<bool, String>,
+    mut open: impl FnMut([f64; 2], [[f64; 2]; 2]) -> Result<bool, String>,
     cancel: &impl CancelSignal,
 ) -> Result<(Vec<Pass>, usize), String> {
     let d = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
@@ -1093,9 +1095,13 @@ pub(crate) fn link_passes(
             return Ok(false);
         }
         let n = (gap / spacing).ceil().max(1.) as usize;
-        for k in 1..n {
-            let t = k as f64 / n as f64;
-            if !open([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])])? {
+        for k in 0..=n {
+            let at = |k: f64| {
+                let t = (k / n as f64).clamp(0., 1.);
+                [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]
+            };
+            let k = k as f64;
+            if !open(at(k), [at(k - 0.5), at(k + 0.5)])? {
                 return Ok(false);
             }
         }
@@ -2469,7 +2475,7 @@ impl ParallelPlan {
                     .collect()
             };
             let (joined, links) =
-                link_passes(passes, within, link_order, spacing, |_| Ok(true), cancel)?;
+                link_passes(passes, within, link_order, spacing, |_, _| Ok(true), cancel)?;
             passes = joined;
             linked_passes = Some(links);
             if !pieces.is_empty() {
@@ -2506,11 +2512,20 @@ impl ParallelPlan {
                     within,
                     link_order,
                     spacing,
-                    |p| {
+                    |p, ways| {
                         let mut near = None;
                         let work = &mut slope_work;
-                        let why = sieve.reason(p, true, &mut near, &flat_scratch, work, cancel)?;
-                        Ok(!matches!(why, Some(SLOPE | LIMITS)))
+                        // (The passes it joins end at its ends, and hold
+                        // there but for the way the link sets off in.)
+                        if !ways.contains(&p) {
+                            let scratch = &flat_scratch;
+                            let why =
+                                sieve.reason(p, &ways, true, &mut near, scratch, work, cancel)?;
+                            if why != Some(REST) {
+                                return Ok(why.is_none());
+                            }
+                        }
+                        Ok(!sieve.outside(p, &ways, near, &flat_scratch, work, cancel)?)
                     },
                     cancel,
                 )?;
@@ -4305,7 +4320,7 @@ fn passes_with_near_ends_are_joined_and_rows_in_pieces_are_cut_piece_by_piece() 
         1.,
         LinkOrder::AsGiven,
         0.25,
-        |_| Ok(true),
+        |_, _| Ok(true),
         &cancel,
     )
     .unwrap();
@@ -4320,7 +4335,7 @@ fn passes_with_near_ends_are_joined_and_rows_in_pieces_are_cut_piece_by_piece() 
         0.4,
         LinkOrder::AsGiven,
         0.25,
-        |_| Ok(true),
+        |_, _| Ok(true),
         &cancel,
     )
     .unwrap();
@@ -4330,7 +4345,7 @@ fn passes_with_near_ends_are_joined_and_rows_in_pieces_are_cut_piece_by_piece() 
         1.,
         LinkOrder::AsGiven,
         0.25,
-        |p| Ok(p[1] < 0.6),
+        |p, _| Ok(p[1] < 0.6),
         &cancel,
     )
     .unwrap();
@@ -4345,7 +4360,7 @@ fn passes_with_near_ends_are_joined_and_rows_in_pieces_are_cut_piece_by_piece() 
         1.,
         LinkOrder::AsGiven,
         0.25,
-        |_| Ok(true),
+        |_, _| Ok(true),
         &cancel,
     )
     .unwrap();
@@ -4368,7 +4383,9 @@ fn passes_with_near_ends_are_joined_and_rows_in_pieces_are_cut_piece_by_piece() 
             }
         })
         .collect();
-    let open = |p: [f64; 2]| Ok(!(4.0..=6.0).contains(&p[0]) || p[0] == 4. || p[0] == 6.);
+    let open = |p: [f64; 2], _: [[f64; 2]; 2]| {
+        Ok(!(4.0..=6.0).contains(&p[0]) || p[0] == 4. || p[0] == 6.)
+    };
     let (in_order, links) =
         link_passes(pieces.clone(), 1., LinkOrder::AsGiven, 0.25, open, &cancel).unwrap();
     // Only at the row ends: 5 links, 7 passes, the band crossed 6 times.
@@ -4861,7 +4878,7 @@ mod chord_tests {
         ];
         let near = |order| {
             let never = crate::stock::NEVER;
-            link_passes(passes.clone(), 1.5, order, 0.25, |_| Ok(true), &never).unwrap()
+            link_passes(passes.clone(), 1.5, order, 0.25, |_, _| Ok(true), &never).unwrap()
         };
         let (joined, links) = near(LinkOrder::Nearest);
         assert_eq!(links, 1);
@@ -4892,7 +4909,7 @@ mod chord_tests {
             1.,
             LinkOrder::AsGiven,
             0.25,
-            |_| Ok(true),
+            |_, _| Ok(true),
             &crate::stock::NEVER,
         )
         .unwrap();

@@ -375,7 +375,15 @@ impl<'a> Region<'a> {
             spacing: self.spacing,
         };
         sieve
-            .reason(p, true, &mut look.near, &look.flat, &mut look.work, cancel)
+            .reason(
+                p,
+                &[],
+                true,
+                &mut look.near,
+                &look.flat,
+                &mut look.work,
+                cancel,
+            )
             .map(|why| why.is_none())
     }
     /// The height of the cutter's reference point at rest at `p`: a ball's

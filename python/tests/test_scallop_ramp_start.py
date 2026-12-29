@@ -52,16 +52,15 @@ def ends(moves, kind):
 
 class ScallopRampStartTest(unittest.TestCase):
     def test_a_ramp_starts_where_the_ball_clears_the_stock(self):
-        # Rings that end near the sides: a flat disc of the ball's radius stands on their skin 4 mm further up.
+        # A ring near the sides: a flat disc of the ball's radius stands on their skin 4 mm further up.
         points = [math.tau * k / 80 for k in range(80)]
-        radii = [17 + 0.6 * math.sin(7 * a) for a in points]
-        edge = Boundary.polygon([(r * math.cos(a), r * math.sin(a)) for r, a in zip(radii, points)])
-        moves, report = finished(camlib.Limits(contain=PlanarRegion("wavy", (Component(edge),), 1e-4)))
+        edge = Boundary.polygon([(17 * math.cos(a), 17 * math.sin(a)) for a in points])
+        moves, report = finished(camlib.Limits(contain=PlanarRegion("round", (Component(edge),), 1e-4)))
         ramped = sum(math.dist(a[:2], b[:2]) for a, b in ends(moves, "plunge"))
-        self.assertGreater(report["ramped_entries"], 0)
+        self.assertEqual(report["ramped_entries"], 1)
         # 0.4 mm of skin is 4.6 mm of ramp at 5 degrees; on the floor's slopes and curves a few times that
-        # (81 mm each before).
-        self.assertLess(ramped / report["ramped_entries"], 40)
+        # (115 mm before).
+        self.assertLess(ramped, 60)
 
 
 if __name__ == "__main__":
