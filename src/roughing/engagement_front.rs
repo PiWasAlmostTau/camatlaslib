@@ -2722,8 +2722,9 @@ fn fit_certifiable(
 /// Whether the committed sweeps of `scene` prove that a cutter of radius `r`
 /// moved along `s` at `z` meets no material thicker than the entry skin
 /// (`crate::entry::skin`): the whole tube of the stroke, of the radius less
-/// the skin, lies in cleared columns (`EngagementScene::clear_line`, a
-/// proof of clearance; the contact-angle bound of `check_leading` is an
+/// the skin, lies in cleared columns (`EngagementScene::clear_along`, and
+/// `clear_line` where it takes several sweeps side by side: proofs of
+/// clearance; the contact-angle bound of `check_leading` is an
 /// upper bound that stays well above zero in cleared space beside earlier
 /// sweeps, so it cannot say a stroke is in air).
 ///
@@ -2740,6 +2741,19 @@ fn wall_piece_is_clear(
     cancel: &impl CancelSignal,
 ) -> Result<bool, String> {
     let skin = crate::entry::skin(tolerance);
+    let length = stroke_length(s);
+    if scene.clear_along(
+        |gone| stroke_part(s, 0., gone / length).b,
+        length,
+        s.arc.is_none(),
+        r - skin,
+        z,
+        skin / 16.,
+        &mut { WALL_PIECE_WORK },
+        cancel,
+    )? {
+        return Ok(true);
+    }
     let (chords, sagitta) = match s.arc {
         None => (1, 0.),
         Some((centre, sweep)) => {

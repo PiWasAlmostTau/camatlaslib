@@ -2,10 +2,10 @@
   "name": "roughing-adaptive-step-up",
   "operations": {
     "rough": {
-      "air_cut_mm": 3054.719,
-      "cut_mm": 14961.811,
-      "cycle_seconds_exact_stop": 1637.286,
-      "cycle_seconds_tangent": 1580.872,
+      "air_cut_mm": 2958.39,
+      "cut_mm": 14865.482,
+      "cycle_seconds_exact_stop": 1624.601,
+      "cycle_seconds_tangent": 1568.947,
       "engagement": {
         "corners_by_kind": {
           "cut>cut": {
@@ -23,7 +23,7 @@
           "lead>cut": {
             "20-60": 0,
             "5-20": 0,
-            "60-100": 64,
+            "60-100": 16,
             "over 100": 0
           },
           "link>cut": {
@@ -45,32 +45,32 @@
             "over 100": 0
           }
         },
-        "corners_over_5": 380,
-        "cut_mm": 14108.728,
-        "entry_feed_mean_deg": 67.76,
-        "entry_feed_mm": 26.596,
+        "corners_over_5": 332,
+        "cut_mm": 14024.074,
+        "entry_feed_mean_deg": 84.99,
+        "entry_feed_mm": 21.203,
         "limit_deg": 41.41,
-        "link_mm": 567.707,
-        "link_none_share": 0.6377,
+        "link_mm": 561.423,
+        "link_none_share": 0.6337,
         "max_deg": 41.5,
-        "mean_deg": 37.87,
-        "none_share": 0.0065,
+        "mean_deg": 38.1,
+        "none_share": 0.0005,
         "over_share": 0.0,
-        "under_10_20_share": 0.0459,
-        "under_20_share": 0.0485,
-        "within_10_share": 0.8991
+        "under_10_20_share": 0.0462,
+        "under_20_share": 0.0488,
+        "within_10_share": 0.9045
       },
-      "link_mm": 567.707,
-      "moves": 7309,
+      "link_mm": 561.423,
+      "moves": 7129,
       "plunges": 15,
       "rapid_mm": 238.896,
       "removed_mm3": 5891.281,
-      "retracts": 53
+      "retracts": 41
     }
   },
   "toolpath": {
-    "cycle_seconds_exact_stop": 1637.286,
-    "cycle_seconds_tangent": 1580.872,
+    "cycle_seconds_exact_stop": 1624.601,
+    "cycle_seconds_tangent": 1568.947,
     "material": {
       "leftover_mm3": [
         903.349,
@@ -81,8 +81,8 @@
         138.595
       ]
     },
-    "moves": 7309,
+    "moves": 7129,
     "post_error": null,
-    "posted_blocks": 7332
+    "posted_blocks": 7152
   }
 }

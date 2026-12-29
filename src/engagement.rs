@@ -1060,6 +1060,94 @@ impl EngagementScene {
         }
         Ok(true)
     }
+    /// Whether a disc of `radius` led along `at` (points by the length gone,
+    /// from 0 to `length`) lies in committed empty columns at `z`, each place
+    /// of it within one sweep. False where that is not found, which proves
+    /// nothing: two sweeps may hold a disc between them (`clear_line`).
+    ///
+    /// A disc with `spare` to the side of its sweep stays in it for as far. A
+    /// path at the edge of what was cut has a sliver to spare all along, for
+    /// which `clear_line` tiles the whole edge of its tube. `straight`: on a
+    /// line the distance to a straight sweep's axis is convex, so a sweep that
+    /// holds the disc at two places holds it between them.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn clear_along(
+        &self,
+        at: impl Fn(f64) -> Point,
+        length: f64,
+        straight: bool,
+        radius: f64,
+        z: f64,
+        least_step: f64,
+        work: &mut u64,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        let spare = |s: &ClearedSweep, p: Point| {
+            let numeric = 4096. * f64::EPSILON * (1. + p[0].abs() + p[1].abs() + radius);
+            s.radius - s.error - numeric - radius - shape_distance(&s.shape, p)
+        };
+        if length.is_nan() || length <= 0. {
+            return Ok(false);
+        }
+        let end = at(length);
+        let mut gone = 0.;
+        loop {
+            let p = at(gone);
+            // How far on from here one sweep holds it.
+            let mut on: f64 = 0.;
+            let mut stack = IndexStack::new(&self.roots);
+            while let Some(id) = stack.pop() {
+                if cancel.is_cancelled() {
+                    return Err("stock-front clear path cancelled".into());
+                }
+                if *work == 0 {
+                    return Ok(false);
+                }
+                *work -= 1;
+                let node = &self.index[id];
+                if node.min_floor > z
+                    || (0..2).any(|k| p[k] < node.bounds[0][k] || p[k] > node.bounds[1][k])
+                {
+                    continue;
+                }
+                if let Some(children) = node.children {
+                    stack.extend(children);
+                    continue;
+                }
+                let s = &self.supports[node.support.unwrap()];
+                if s.floor > z {
+                    continue;
+                }
+                let here = spare(s, p);
+                if here < 0. {
+                    continue;
+                }
+                on = on.max(here);
+                if straight && matches!(s.shape, Shape::Line { .. }) {
+                    if spare(s, end) >= 0. {
+                        return Ok(true);
+                    }
+                    let (mut held, mut out) = (gone, length);
+                    while out - held > least_step {
+                        let middle = (held + out) / 2.;
+                        if spare(s, at(middle)) >= 0. {
+                            held = middle;
+                        } else {
+                            out = middle;
+                        }
+                    }
+                    on = on.max(held - gone);
+                }
+            }
+            if gone + on >= length {
+                return Ok(true);
+            }
+            if on < least_step {
+                return Ok(false);
+            }
+            gone += on;
+        }
+    }
     /// Cheap rejection only. A positive result does not prove disk clearance;
     /// callers must still use clear_disk before admitting a descent.
     pub(crate) fn disk_may_be_clear(
@@ -3191,6 +3279,79 @@ mod leading_tests {
 mod full_column_tests {
     use super::*;
     use crate::motion::MoveKind;
+    /// Along a path that was cut a level below, slanted to the axes: its own
+    /// edge is a hundredth away all along.
+    #[test]
+    fn a_path_already_cut_is_clear_along_it_with_little_work() {
+        let never = crate::stock::NEVER;
+        let line = |a: Point, b: Point| {
+            move |gone: f64| {
+                let t = gone / distance(a, b);
+                [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]
+            }
+        };
+        let cut = |ends: &[(Point, Point)], floor: f64| {
+            let motions = ends.iter().map(|&(a, b)| {
+                let motion = Motion {
+                    id: 1,
+                    operation: "test".into(),
+                    tool: "t".into(),
+                    kind: MoveKind::Cut,
+                    curve: Curve::Line {
+                        start: [a[0], a[1], floor],
+                        end: [b[0], b[1], floor],
+                    },
+                    feed_mm_min: Some(600.),
+                    axis: Default::default(),
+                };
+                ClearedSweep::from_motion(&motion, 5., 1e-5).unwrap()
+            });
+            let stock = StockSpec {
+                version: 1,
+                units: "mm".into(),
+                min_mm: [-40., -40., 0.],
+                max_mm: [40., 40., 10.],
+                cell_size_mm: 1.,
+                max_cells: 10000,
+            };
+            EngagementScene::new(stock, motions.collect()).unwrap()
+        };
+        let (a, m, b) = ([-20., -7.], [1., 0.], [22., 7.]);
+        let scene = cut(&[(a, m), (m, b)], 0.);
+        let length = distance(a, b);
+        let clear = |scene: &EngagementScene, radius: f64, z: f64| {
+            let mut work = 100;
+            scene
+                .clear_along(line(a, b), length, true, radius, z, 1e-3, &mut work, &never)
+                .unwrap()
+        };
+        assert!(clear(&scene, 4.99, 2.));
+        // Not wider than it was cut, nor deeper.
+        assert!(!clear(&scene, 5.01, 2.));
+        assert!(!clear(&scene, 4.99, -0.1));
+        // Nor over a gap.
+        let gap = cut(&[(a, [0., -1. / 3.]), ([2., 1. / 3.], b)], 0.);
+        assert!(!clear(&gap, 4.99, 2.));
+        let disks = super::full_column_tests::scene;
+        // Round a circle that was cut, a hair inside its edge, beside its path
+        // too; not over the edge.
+        let round = |radius: f64, from: f64, to: f64, cutter: f64| {
+            let ring = disks(&[([0., 0.], 8., 5.)], 3.);
+            let at = |gone: f64| {
+                let angle = from + gone / radius;
+                [radius * angle.cos(), radius * angle.sin()]
+            };
+            let (length, mut work) = (radius * (to - from), 100_000);
+            ring.clear_along(at, length, false, cutter, 5., 1e-3, &mut work, &never)
+                .unwrap()
+        };
+        assert!(round(8., 0.3, 1.8, 2.99));
+        assert!(round(8.5, 0.3, 1.8, 2.49));
+        assert!(!round(8., 0.3, 1.8, 3.01));
+        assert!(!round(8.5, 0.3, 1.8, 2.51));
+        // Nothing is said of no path.
+        assert!(!round(8., 0.3, 0.3, 2.99));
+    }
     #[test]
     fn clear_line_requires_the_whole_capsule_at_the_requested_floor() {
         let joined = scene(&[([-1., 0.], 0.5, 5.), ([1., 0.], 0.5, 5.)], 1.);
