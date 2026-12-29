@@ -2,7 +2,7 @@
   "name": "geodesic-dome-floor",
   "operations": {
     "finish": {
-      "air_cut_mm": 629.448,
+      "air_cut_mm": 629.446,
       "cut_mm": 6902.846,
       "cycle_seconds_exact_stop": 949.419,
       "cycle_seconds_tangent": 945.008,
