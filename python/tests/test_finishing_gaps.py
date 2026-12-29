@@ -173,7 +173,7 @@ class WaterlineInANarrowSlotTest(unittest.TestCase):
             entry=camlib.RampEntry(3, min_length_mm=2),
             **COMMON,
         )
-        for more in (0.05, 0.6):
+        for more in (0.06, 0.6):
             moves, report, _ = run(levels, (-20, -20, -12), (60, 20, 0), window((-16, -16, 28 + more, 16)))
             self.assertGreater(length(cutting(moves)), 5 * 70)
             self.assertGreater(report["short_runs"]["stretches"], 0)

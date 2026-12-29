@@ -3,7 +3,7 @@
   "operations": {
     "finish-levels": {
       "air_cut_mm": 44.304,
-      "cut_mm": 2938.421,
+      "cut_mm": 2938.422,
       "cycle_seconds_exact_stop": 350.992,
       "cycle_seconds_tangent": 350.446,
       "link_mm": 0.0,

@@ -40,7 +40,7 @@ the tenth on `fix/swarf-certificate`,
 the eleventh on `fix/trace-breakthrough`,
 the next six on `fix/finishing-gaps`, the next five on `fix/scallop-links`, the next three on
 `fix/waterline-links`, the next five on `fix/scallop-walls`,
-the rest on `fix/thin-faces`:
+the next on `fix/thin-faces`, the rest on `fix/waterline-speed`:
 
 | What was wrong | What changed |
 |---|---|
@@ -75,6 +75,7 @@ the rest on `fix/thin-faces`:
 | `Scallop` and `Geodesic` inside slope limits run in waves with hooks: the edge of the area is a staircase of whole triangles, and every ring repeats it | the area ends where the surface itself has the limit's slope |
 | `steep_and_shallow` with rows leaves up to 0.3 mm in a fillet the ball just fits, unless a pencil pass follows | the pass along the boundary runs there too |
 | `Scallop` inside machining limits cuts side to side, with a lift at every pass, instead of in rings: cutting the area out left a triangle of no width, and one had the area refused | such triangles are mended, and the surface stays closed |
+| `Waterline` takes up to a hundred times as long on a level with one sharp inside corner: every cell of the level is halved for it, down to the finest | only the cell that cannot be proven is split |
 
 ## Known and not fixed yet
 
