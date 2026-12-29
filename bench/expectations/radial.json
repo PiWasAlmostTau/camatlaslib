@@ -2,21 +2,21 @@
   "name": "radial",
   "operations": {
     "radial": {
-      "air_cut_mm": 100.749,
-      "cut_mm": 527.956,
-      "cycle_seconds_exact_stop": 118.005,
-      "cycle_seconds_tangent": 116.948,
+      "air_cut_mm": 93.104,
+      "cut_mm": 520.34,
+      "cycle_seconds_exact_stop": 114.869,
+      "cycle_seconds_tangent": 113.901,
       "link_mm": 0.0,
-      "moves": 765,
-      "plunges": 159,
+      "moves": 729,
+      "plunges": 123,
       "rapid_mm": 190.534,
       "removed_mm3": 10.228,
       "retracts": 44
     }
   },
   "toolpath": {
-    "cycle_seconds_exact_stop": 118.005,
-    "cycle_seconds_tangent": 116.948,
+    "cycle_seconds_exact_stop": 114.869,
+    "cycle_seconds_tangent": 113.901,
     "material": {
       "leftover_mm3": [
         1.096,
@@ -27,8 +27,8 @@
         67.258
       ]
     },
-    "moves": 765,
+    "moves": 729,
     "post_error": null,
-    "posted_blocks": 788
+    "posted_blocks": 752
   }
 }

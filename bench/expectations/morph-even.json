@@ -2,21 +2,21 @@
   "name": "morph-even",
   "operations": {
     "morph": {
-      "air_cut_mm": 199.657,
-      "cut_mm": 491.35,
-      "cycle_seconds_exact_stop": 111.718,
-      "cycle_seconds_tangent": 109.826,
+      "air_cut_mm": 154.586,
+      "cut_mm": 446.279,
+      "cycle_seconds_exact_stop": 92.9,
+      "cycle_seconds_tangent": 91.797,
       "link_mm": 0.0,
-      "moves": 642,
-      "plunges": 471,
+      "moves": 326,
+      "plunges": 155,
       "rapid_mm": 127.816,
       "removed_mm3": 6.737,
       "retracts": 40
     }
   },
   "toolpath": {
-    "cycle_seconds_exact_stop": 111.718,
-    "cycle_seconds_tangent": 109.826,
+    "cycle_seconds_exact_stop": 92.9,
+    "cycle_seconds_tangent": 91.797,
     "material": {
       "leftover_mm3": [
         4.37,
@@ -27,8 +27,8 @@
         38.869
       ]
     },
-    "moves": 642,
+    "moves": 326,
     "post_error": null,
-    "posted_blocks": 665
+    "posted_blocks": 349
   }
 }

@@ -3306,7 +3306,7 @@ impl ParallelPlan {
     /// plunges there, in air, and leads in (`side_entries`). Failing that,
     /// the declared `RampEntry` ramps down the pass's own path (a raster
     /// row's line, or a pattern pass's polyline, as far as a ramp from the
-    /// feed height would reach), from the stock's top over that path, never
+    /// feed height would reach), from where the cutter is clear of the stock over it, never
     /// below the part's contact along it (z = max(planar ramp, contact)),
     /// every move proven clear of the part (`ramped_entries`). Where the
     /// pass is too short for that ramp (it would have to reverse on a span
@@ -3395,33 +3395,30 @@ impl ParallelPlan {
             .iter()
             .map(|&(p, q)| crate::pocket::Stroke::line(p, q))
             .collect();
-        // The stock's top over the ramp's own footprint: the stretch of the
+        // How high the cutter clears the stock over the ramp's own footprint: the stretch of the
         // path a ramp from that height needs (the whole path when it must
         // reverse), raised until it no longer grows.
-        let over = |span: f64| -> Result<f64, String> {
-            let mut top = f64::MIN;
+        // (Called for growing spans: `seen` of the path is read already.)
+        let (mut seen, mut most) = (0., excess);
+        let mut over = |span: f64| -> Result<f64, String> {
             let mut walked = 0.;
             for &(p, q) in &segments {
                 let d = (q[0] - p[0]).hypot(q[1] - p[1]);
-                let f = if walked + d > span {
-                    ((span - walked) / d).clamp(0., 1.)
-                } else {
-                    1.
+                let at = |along: f64| {
+                    let f = ((along - walked) / d).clamp(0., 1.);
+                    [p[0] + f * (q[0] - p[0]), p[1] + f * (q[1] - p[1])]
                 };
-                let q = [p[0] + f * (q[0] - p[0]), p[1] + f * (q[1] - p[1])];
-                top = top.max(crate::flat::segment_stock_top(
-                    stock,
-                    p,
-                    q,
-                    self.radius,
-                    cancel,
-                )?);
-                walked += f * d;
-                if f < 1. {
+                if walked + d > seen && span > seen {
+                    most =
+                        self.stock_over_ramp(stock, at(seen), at(span), entry, most, work, cancel)?;
+                }
+                walked += d;
+                if walked > span {
                     break;
                 }
             }
-            Ok(top)
+            seen = span.max(seen);
+            Ok(entry + most)
         };
         let mut top = entry + excess;
         if let Some(ramp) = self.op.entry.as_ref().and_then(|e| e.ramp())
@@ -3444,7 +3441,7 @@ impl ParallelPlan {
         }
         let b = line.last().copied().unwrap_or(a);
         let which = format!(
-            "{} finishing {}: the pass entered at X{:.3} Y{:.3} Z{entry:.3} (its path runs towards X{:.3} Y{:.3}) has live stock {excess:.3} mm above the cutter there and up to Z{top:.3} along the path",
+            "{} finishing {}: the pass entered at X{:.3} Y{:.3} Z{entry:.3} (its path runs towards X{:.3} Y{:.3}) has live stock {excess:.3} mm above the cutter there, which clears it along the path at Z{top:.3}",
             self.op.pattern.name(),
             self.op.id,
             a[0],
@@ -3480,18 +3477,20 @@ impl ParallelPlan {
             Ok(curves) => (curves, top, &line[..]),
             // A pass too short to ramp on, or to reverse a ramp on (#586):
             // entered along its lead-in line instead, where that fits.
-            Err(refusal) => match self.lead_in_ramp(stock, &line, entry, excess, ramp, cancel)? {
-                Some((curves, top)) => {
-                    self.report.lead_in_ramps += 1;
-                    (curves, top, &[][..])
+            Err(refusal) => {
+                match self.lead_in_ramp(stock, &line, entry, excess, ramp, work, cancel)? {
+                    Some((curves, top)) => {
+                        self.report.lead_in_ramps += 1;
+                        (curves, top, &[][..])
+                    }
+                    None => {
+                        return Err(format!(
+                            "{refusal}; nor does a ramp along its lead-in line (back along its first segment, at most {:.3} mm, or straight away from the stock) fit within the feed height, the machining limits and the declared angle and min_length_mm. Use a steeper declared angle, a longer pass, or rough this area first",
+                            self.lead_in_reach()
+                        ));
+                    }
                 }
-                None => {
-                    return Err(format!(
-                        "{refusal}; nor does a ramp along its lead-in line (back along its first segment, at most {:.3} mm, or straight away from the stock) fit within the feed height, the machining limits and the declared angle and min_length_mm. Use a steeper declared angle, a longer pass, or rough this area first",
-                        self.lead_in_reach()
-                    ));
-                }
-            },
+            }
         };
         match self.follow_ramp(&curves, a, way, top, stock, work, cancel)? {
             Ok(points) => {
@@ -3524,12 +3523,13 @@ impl ParallelPlan {
     /// line followed by the pass. The ramp zigzags on the line, every leg
     /// within the declared angle and, where it turns back, at least
     /// `min_length_mm` long (a one-leg ramp where the line is long enough),
-    /// and ends at the pass's entry at its height. Its top is the stock's
-    /// top over the line (the cutter's footprint), at or below the feed
+    /// and ends at the pass's entry at its height. Its top is where the
+    /// cutter clears the stock over the line, at or below the feed
     /// height; the plunge to it and every leg are within the machining
     /// limits; the legs are then followed above the part and proven clear
     /// like any ramp (`follow_ramp`, by the caller). None where no
     /// direction fits.
+    #[allow(clippy::too_many_arguments)]
     fn lead_in_ramp(
         &self,
         stock: &Stock,
@@ -3537,6 +3537,7 @@ impl ParallelPlan {
         entry: f64,
         excess: f64,
         ramp: &crate::entry::RampEntry,
+        work: &mut SurfaceWork,
         cancel: &impl CancelSignal,
     ) -> Result<Option<(Vec<Curve>, f64)>, String> {
         let a = line[0];
@@ -3556,7 +3557,7 @@ impl ParallelPlan {
         let tan = ramp.angle_rad.tan();
         let reach = self.lead_in_reach();
         'direction: for back in directions {
-            // The line's length and the stock's top over it, raised until
+            // The line's length and the height clear over it, raised until
             // it no longer grows: a one-leg ramp where the angle needs no
             // more than the reach, else a zigzag over the whole reach.
             let mut top = entry + excess;
@@ -3565,8 +3566,8 @@ impl ParallelPlan {
             for _ in 0..32 {
                 span = ((top - entry) / tan).min(reach);
                 let end = [a[0] + span * back[0], a[1] + span * back[1]];
-                let next = crate::flat::segment_stock_top(stock, a, end, self.radius, cancel)?
-                    .max(entry + excess);
+                let next =
+                    entry + self.stock_over_ramp(stock, a, end, entry, excess, work, cancel)?;
                 if next <= top {
                     settled = true;
                     break;
@@ -3636,11 +3637,11 @@ impl ParallelPlan {
             [q[0], q[1]]
         });
         // (tip point, its planar ramp height).
-        let mut samples: Vec<(Vec3, f64)> = way_to(way, first, 16. * self.op.tolerance_mm)
-            .into_iter()
-            .chain([first])
-            .map(|p| ([p[0], p[1], top], top))
-            .collect();
+        let mut samples: Vec<(Vec3, f64)> = vec![];
+        for p in (way_to(way, first, 16. * self.op.tolerance_mm).into_iter()).chain([first]) {
+            let contact = self.contact_z(p, work, cancel)? - self.tip_offset;
+            samples.push(([p[0], p[1], top.max(contact)], top));
+        }
         for c in curves {
             let (p, q) = (c.start(), c.end());
             let run = (q[0] - p[0]).hypot(q[1] - p[1]);
@@ -3704,6 +3705,54 @@ impl ParallelPlan {
     /// within the cell (its circumscribed disk) plus the stock to leave and
     /// a tolerance.
     fn entry_excess(&self, stock: &Stock, xy: [f64; 2], tip: f64) -> (f64, f64) {
+        self.excess_about(stock, xy, tip, 0.)
+    }
+    /// The most live stock, or `most`, that stands anywhere from `a` to `b`
+    /// above the cutter where a ramp down to `entry` ends up: at that height
+    /// or, where the path climbs, on the part. By the cutter's own shape:
+    /// beside a wall a ball stands clear far below the wall's top. A ramp
+    /// that starts so far above the entry nowhere cuts deeper than the pass.
+    #[allow(clippy::too_many_arguments)]
+    fn stock_over_ramp(
+        &self,
+        stock: &Stock,
+        a: [f64; 2],
+        b: [f64; 2],
+        entry: f64,
+        before: f64,
+        work: &mut SurfaceWork,
+        cancel: &impl CancelSignal,
+    ) -> Result<f64, String> {
+        // Over all the stock under the cutter's whole width it is clear too. That
+        // is exact along the path, where the places looked at below stand for
+        // what is near them, and can reach the skin on a wall the cutter passes.
+        let whole = crate::flat::segment_stock_top(stock, a, b, self.radius, cancel)? - entry;
+        if whole <= before {
+            return Ok(before);
+        }
+        let mut most = before;
+        let [wx, wy] = stock.cell_widths_mm();
+        let length = (b[0] - a[0]).hypot(b[1] - a[1]);
+        let n = (length / (0.5 * wx.min(wy))).ceil().max(1.);
+        if n > 1e6 {
+            return Err("path too long to read the stock over".into());
+        }
+        for i in 0..=n as usize {
+            if i % 256 == 0 && cancel.is_cancelled() {
+                return Err("planning cancelled while reading the stock".into());
+            }
+            let f = i as f64 / n;
+            let xy = [a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])];
+            let about = 0.5 * length / n;
+            if self.excess_about(stock, xy, entry + most, about).0 > 0. {
+                let pass = self.contact_z(xy, work, cancel)? - self.tip_offset;
+                most += (self.excess_about(stock, xy, entry.max(pass) + most, about)).0;
+            }
+        }
+        Ok(most.min(whole))
+    }
+    /// `entry_excess` for the axis anywhere within `about` of `xy`.
+    fn excess_about(&self, stock: &Stock, xy: [f64; 2], tip: f64, about: f64) -> (f64, f64) {
         let [wx, wy] = stock.cell_widths_mm();
         let half = 0.5 * wx.hypot(wy);
         let mut scratch = self.part_scratch.borrow_mut();
@@ -3714,6 +3763,7 @@ impl ParallelPlan {
             tip,
             self.radius,
             self.tip_offset,
+            about,
             |_, c, upper| {
                 let top = self.part.max_height(c, c, half, seen, stamp);
                 upper
@@ -3938,7 +3988,7 @@ impl ParallelPlan {
                     } else {
                         Phase::Ramp
                     };
-                    // Down through air to the stock's top (a ramp's start),
+                    // Down through air to a ramp's start,
                     // or onto the entry.
                     self.emit(
                         [xy[0], xy[1], self.entry_target.min(self.position[2])],
@@ -4441,19 +4491,22 @@ fn xy_off_chord(q: Vec3, a: Vec3, b: Vec3) -> f64 {
 /// A cell whose upper bound is no higher than `at_size` says the part
 /// itself stands there (stock finished to size: the bound's own resolution,
 /// a whole cell's height range of the part) is not counted; the most such a
-/// cell stands above the face is returned as the admitted excess.
+/// cell stands above the face is returned as the admitted excess. The axis may
+/// be anywhere within `about` of `xy`.
+#[allow(clippy::too_many_arguments)]
 fn plunge_excess(
     stock: &Stock,
     xy: [f64; 2],
     tip: f64,
     r: f64,
     ball: f64,
+    about: f64,
     mut at_size: impl FnMut(usize, [f64; 2], f64) -> bool,
 ) -> (f64, f64) {
     let spec = stock.spec();
     let [nx, ny] = stock.dimensions();
     let [wx, wy] = stock.cell_widths_mm();
-    let reach = r;
+    let reach = r + about;
     let range = |c: f64, lo: f64, w: f64, n: usize| {
         let a = ((c - reach - lo) / w).floor().max(0.) as usize;
         let b = (((c + reach - lo) / w).ceil().max(0.) as usize).min(n);
@@ -4473,7 +4526,7 @@ fn plunge_excess(
             // lower face is lowest at that nearest point.
             let gx = ((c[0] - xy[0]).abs() - wx / 2.).max(0.);
             let gy = ((c[1] - xy[1]).abs() - wy / 2.).max(0.);
-            let rho = gx.hypot(gy);
+            let rho = (gx.hypot(gy) - about).max(0.);
             if rho > r {
                 continue;
             }

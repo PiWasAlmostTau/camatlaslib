@@ -3116,11 +3116,14 @@ machining limits allow the plunge and the lead, and the horizontal lead at
 the entry height to the pass is proven clear of the part (`side_entries`).
 Failing that, the pass is entered by the declared `entry=RampEntry(angle_deg,
 min_length_mm=..., feed_mm_min=...)` (as `Flat`, `Pocket` and `Contour` take
-it): the cutter comes down through air to the stock's top over the path the
-ramp follows (the raster row's line, or the pattern pass's own path), then
-zigzags down that path at the declared angle and feed, never below the
-part's contact along it, every move proven clear of the protected part; the
-report counts them as `ramped_entries`. A Scallop or Geodesic pass that
+it): the cutter comes down through air to a height above the entry, then
+zigzags down the path the ramp follows (the raster row's line, or the pattern
+pass's own path) at the declared angle and feed, never below the part's
+contact along it, every move proven clear of the protected part; the report
+counts them as `ramped_entries`. The height is the most that live stock
+stands above the cutter's own lower face anywhere along that path, with the
+cutter at the entry's height or, where the path climbs, on the part: the ramp
+cuts nowhere deeper than the pass does. A Scallop or Geodesic pass that
 cannot be entered where it was given to start (a ramp cannot come down along
 a path that climbs: the fill pass from a hollow's bottom out to its rim, a
 ring that dips into a hollow) is taken from another end before anything is
@@ -3136,8 +3139,8 @@ line instead, as Waterline enters its runs too short to reverse a ramp on
 straight away from the stock's box when the entry is beside it), the line a
 side entry leads in along. That is FreeCAD's ramp entry dressup's "path that
 comes after the plunge", here the lead-in followed by the pass. The cutter
-comes down through air to the stock's top over that line (at or below the
-feed height), runs along it to where the ramp starts, and zigzags down it to
+comes down through air to that height over that line (at or below the feed
+height), runs along it to where the ramp starts, and zigzags down it to
 the pass's entry: every leg within the declared angle and, where it turns
 back, at least `min_length_mm` long (one leg where the line is long enough;
 the line is at most four cutter radii long, so a `min_length_mm` longer than

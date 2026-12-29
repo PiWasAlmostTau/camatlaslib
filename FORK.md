@@ -40,7 +40,7 @@ the tenth on `fix/swarf-certificate`,
 the eleventh on `fix/trace-breakthrough`,
 the next six on `fix/finishing-gaps`, the next five on `fix/scallop-links`, the next three on
 `fix/waterline-links`, the next five on `fix/scallop-walls`,
-the next on `fix/thin-faces`, the next on `fix/waterline-speed`, the next on `fix/one-wall-at-a-time`, the rest on `fix/fillet-ridges`:
+the next on `fix/thin-faces`, the next on `fix/waterline-speed`, the next on `fix/one-wall-at-a-time`, the next on `fix/fillet-ridges` and `fix/fillet-planning`, the rest on `fix/ring-ramps`:
 
 | What was wrong | What changed |
 |---|---|
@@ -79,6 +79,7 @@ the next on `fix/thin-faces`, the next on `fix/waterline-speed`, the next on `fi
 | `Waterline` cuts a pocket's wall, an island in it and the outline round both in turns, entering each again from the top at every level | each wall is cut from top to bottom on its own; a wall an island runs into comes after the island |
 | A steep pass ends in scraps of a few millimetres along the foot of a wall and where the slope is about the limit, each with a ramp from the top | a stretch shorter than four ball radii there (within 5 degrees of the limit) is cut on through |
 | `Waterline` spaces its levels as for a flat wall in a rounding the ball nearly fills: ridges many times as high as asked | an in-between level there, where the ridge is too high |
+| `Scallop` and the other patterns start a ramp above the highest stock under a flat disc of the ball's radius: beside a wall, a radius too high; where the pass climbs further on, as high as it climbs | a ramp starts as far above the pass as stock stands over it, by the cutter's own shape |
 
 ## Known and not fixed yet
 
@@ -104,3 +105,5 @@ Worst first, as Atlas meets them:
 11. `Flat` refuses a floor whose surrounding walls come as finely faceted strips ("constructed region failed topology
     validation"): slivers 0.00007 mm long left by its own offsets.
 12. `Flat` takes no bull nose, where `Pocket`, `Contour` and `Facing` do.
+13. Limits cut `Scallop` rings into scraps under a millimetre, each with its own lift and ramp, or refused as too short
+    for one. Leaving out those the other rings seem to cover left metal at an area's edge; they want joining.

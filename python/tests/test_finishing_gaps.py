@@ -281,27 +281,28 @@ class PassesNoEntryReachesTest(unittest.TestCase):
             self.rows(self.SPOT, leave_unentered=True)
 
     def test_a_row_that_climbs_a_step_is_cut_from_its_other_end(self):
-        # Rows over a step 4 mm high, the stock level with its top. A ramp cannot come down along a row that jumps up
-        # the step on its way: every second row, cut to and fro, starts at the bottom, and was refused.
+        # Rows over a step 4 mm high, the stock level with its top. With no entry declared, every second row, cut to
+        # and fro, starts in the stock at the bottom, and was refused. A ramp needs no other end: it begins over the
+        # stock and follows the row up the step and back.
         step = faces(
             ((0, 0, 0), (20, 0, 0), (20, 20, 0), (0, 20, 0)),
             ((20, 0, 0), (20, 0, 4), (20, 20, 4), (20, 20, 0)),
             ((20, 0, 4), (40, 0, 4), (40, 20, 4), (20, 20, 4)),
         )
-        rows = camlib.Parallel(
-            "rows",
-            ball(3),
-            step,
-            -1,
-            1,
-            40,
-            contain_by="center",
-            entry=camlib.RampEntry(5, min_length_mm=2),
-            link_within_mm=0,
-            **COMMON,
-        )
-        _, report, _ = run(rows, (0, 0, -2), (40, 20, 4), window((14, 5, 22, 15)))
-        self.assertGreater(report["retaken_passes"], 0)
+        for entry, retaken in ((None, True), (camlib.RampEntry(5, min_length_mm=2), False)):
+            with self.subTest(entry=entry):
+                rows = camlib.Parallel(
+                    "rows", ball(3), step, -1, 1, 40, contain_by="center", entry=entry, link_within_mm=0, **COMMON
+                )
+                moves, report, _ = run(rows, (0, 0, -2), (40, 20, 4), window((14, 5, 22, 15)))
+                self.assertEqual(report.get("retaken_passes", 0) > 0, retaken)
+                for move in moves:
+                    a, b = move["curve"]["start"], move["curve"]["end"]
+                    for k in range(41):
+                        x, _, z = (p + k / 40 * (q - p) for p, q in zip(a, b))
+                        # The ball's centre keeps its radius from the step's edge and wall, and from the floor.
+                        away = math.hypot(max(20 - x, 0), max(z + 3 - 4, 0))
+                        self.assertGreater(min(away, z + 3) if x < 20 else z - 1, 3 - 2e-3, (move["kind"], x, z))
 
 
 class RampOntoABentPassTest(unittest.TestCase):
