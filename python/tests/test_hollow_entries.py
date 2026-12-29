@@ -3,7 +3,8 @@
 `support/bowl_plate.py`: a spherical hollow in a square plate, roughed to 0.3 mm. Geodesic finishing from the
 boundary was refused there at every stepover tried: its fill pass along the plate's diagonal starts at the hollow's
 bottom, under the stock left there, and a ramp cannot come down along a path that climbs out of the hollow. The pass
-is now taken from its other end, on the plate's top, and a ring that cannot be ramped onto where it was given to
+was then taken from its other end, on the plate's top (`test_finishing_gaps` still has a row that is); short as it
+is, it is now cut out and back from the ring beside it and needs no entry. A ring that cannot be ramped onto where it was given to
 start is started at its highest point.
 
 Checked against the hollow itself, not the planner: the ball never in the part, and neighbouring turns the stepover
@@ -100,9 +101,9 @@ class HollowEntriesTest(unittest.TestCase):
         cls.mesh = part.surface()
         cls.moves, cls.report = run(cls.mesh, STEPOVER)
 
-    def test_the_hollow_is_finished_and_a_pass_was_taken_from_another_end(self):
+    def test_the_hollow_is_finished_without_an_entry_at_its_bottom(self):
         # Before: refused ("the declared ramp down the pass's path is not clear of the part").
-        self.assertGreaterEqual(self.report["retaken_passes"], 1)
+        self.assertNotIn("retaken_passes", self.report)
         self.assertGreater(sum(1 for m in self.moves if m["kind"] == "cut"), 1000)
 
     def test_the_ball_is_never_in_the_part(self):

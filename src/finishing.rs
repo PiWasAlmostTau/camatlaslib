@@ -3333,14 +3333,30 @@ impl ParallelPlan {
             .map_or(0., |r| {
                 (self.heights.feed - entry).max(0.) / r.angle_rad.tan()
             });
-        // The path, up to the length a ramp from the feed height would need.
-        let mut segments = vec![];
+        // The path, up to the length a ramp from the feed height would need,
+        // or to where it doubles back on itself (a short pass cut out and
+        // back from a ring): the ramp turns there instead, not again on the
+        // short way out and back, a span under `min_length_mm`.
+        let turn = self
+            .op
+            .entry
+            .as_ref()
+            .and_then(|e| e.ramp())
+            .and_then(|r| r.min_length_mm);
+        let mut segments: Vec<([f64; 2], [f64; 2])> = vec![];
         let mut length = 0.;
         for w in line.windows(2) {
             let (p, q) = (w[0], w[1]);
             let d = (q[0] - p[0]).hypot(q[1] - p[1]);
             if d <= 0. {
                 continue;
+            }
+            if let (Some(least), Some((from, to))) = (turn, segments.last())
+                && length >= least
+                && (to[0] - from[0]) * (q[0] - p[0]) + (to[1] - from[1]) * (q[1] - p[1])
+                    < -0.5 * (to[0] - from[0]).hypot(to[1] - from[1]) * d
+            {
+                break;
             }
             let f = if length + d > reach {
                 ((reach - length) / d).max(0.)
