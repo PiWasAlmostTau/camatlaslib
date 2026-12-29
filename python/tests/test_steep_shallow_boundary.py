@@ -140,10 +140,11 @@ class SteepAndShallowBoundaryTest(unittest.TestCase):
             away = (self.band(26, 28) | self.band(32, 34)).nonzero()[0]
             self.assertAlmostEqual(float(twice[away].mean()), expected, delta=0.02, msg=name)
         lengths = {name: sum(cut_length(ms) for ms in moves.values()) for name, (_, moves, _) in self.runs.items()}
-        # The band cut twice was 550 mm of 8,570; the pass along the boundary is 72 mm.
-        self.assertLess(lengths["boundary"], lengths["overlap"] - 400)
-        self.assertGreater(lengths["boundary"], lengths["bare"] + 60)
-        self.assertLess(lengths["boundary"], lengths["bare"] + 100)
+        # The band cut twice is 550 mm of 8,700; the pass along the boundary is 72 mm, and the one along the dome's foot,
+        # where the slope goes from 0 past the threshold in one step, 107 mm.
+        self.assertLess(lengths["boundary"], lengths["overlap"] - 300)
+        self.assertGreater(lengths["boundary"], lengths["bare"] + 160)
+        self.assertLess(lengths["boundary"], lengths["bare"] + 200)
 
     def test_what_is_left_at_the_boundary_is_what_is_left_either_side(self):
         def most(name, low, high):
@@ -163,7 +164,8 @@ class SteepAndShallowBoundaryTest(unittest.TestCase):
         steep, shallow = ops
         self.assertEqual((steep.slope_from_deg, shallow.slope_to_deg), (THRESHOLD, THRESHOLD))
         self.assertTrue(shallow.slope_boundary_pass)
-        self.assertEqual(reports[shallow.id]["slope_boundary_passes"], 1)
+        # One round the dome, one round its foot.
+        self.assertEqual(reports[shallow.id]["slope_boundary_passes"], 2)
         self.assertNotIn("slope_boundary_passes", self.runs["overlap"][2][self.runs["overlap"][0][1].id])
         # The ball touches the dome at 30 degrees with its centre (20 + 3) sin 30 from the axis (0.0075 more for
         # the 0.015 it is planned larger): a ring there, the last thing the shallow operation cuts.

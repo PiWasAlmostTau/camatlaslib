@@ -26,8 +26,13 @@ pub(crate) type Margin<'a> = dyn Fn(Vec3, Vec3) -> Result<f64, String> + 'a;
 const ON_LINE: f64 = 0.02;
 /// Halvings of one edge at most: 2^24 times `size` is no part.
 const ROUNDS: usize = 24;
-/// A slope this near the limit (radians) is on it.
-const SLOPE_GUARD: f64 = 1e-9;
+/// A slope this near a limit (radians, 0.2 degrees) is on it.
+const SLOPE_ON_LINE: f64 = 0.2 * std::f64::consts::PI / 180.;
+/// A face this near a limit (radians, 0.01 degrees) is drawn at it.
+const SLOPE_AT_LIMIT: f64 = 0.01 * std::f64::consts::PI / 180.;
+/// Faces that meet at more than this (radians, 30 degrees) are not facets of
+/// one smooth surface.
+const CREASE: f64 = std::f64::consts::PI / 6.;
 const MOST_FACES: usize = 4_000_000;
 
 struct Cut<'a> {
@@ -284,62 +289,253 @@ pub(super) fn within(
     Ok(out)
 }
 
+/// The slope (radians from the horizontal) of the smooth surface the faces
+/// stand for, at each face's corners: from the faces round the vertex that
+/// are reached without crossing a crease, so the same for two faces beside a
+/// smooth edge. The larger faces have far the most say (by area squared): a
+/// plane keeps its own slope where narrow facets of a fillet begin.
+///
+/// Also the least and the greatest slope of those faces themselves.
+fn corner_slopes(drive: &Drive) -> Vec<[(f64, f64, f64); 3]> {
+    let topo = &drive.topo;
+    let slope = |n: Vec3| metallic::acos(n[2].clamp(-1., 1.));
+    let crease: Vec<bool> = topo
+        .faces
+        .iter()
+        .map(|&[f, g]| {
+            g == NONE || dot(drive.n[f as usize], drive.n[g as usize]) < metallic::cos(CREASE)
+        })
+        .collect();
+    (0..drive.t.len() as u32)
+        .map(|f| {
+            drive.t[f as usize].map(|v| {
+                let mut seen = vec![f];
+                let mut next = 0;
+                while next < seen.len() {
+                    for &e in &topo.tri_edges[seen[next] as usize] {
+                        if crease[e as usize] || !topo.edges[e as usize].contains(&v) {
+                            continue;
+                        }
+                        let g = topo.other(e, seen[next]);
+                        if !seen.contains(&g) {
+                            seen.push(g);
+                        }
+                    }
+                    next += 1;
+                }
+                // In one order for every face that sees them.
+                seen.sort_unstable();
+                let (mut sum, mut least, mut most) = ([0.; 3], f64::INFINITY, 0f64);
+                for &g in &seen {
+                    let [a, b, c] = drive.t[g as usize].map(|k| drive.v[k as usize]);
+                    let area = norm(cross(sub(b, a), sub(c, a)));
+                    let n = drive.n[g as usize];
+                    sum = axpy(sum, area * area, n);
+                    least = least.min(slope(n));
+                    most = most.max(slope(n));
+                }
+                (slope(scale(sum, 1. / norm(sum).max(1e-300))), least, most)
+            })
+        })
+        .collect()
+}
+
+/// A corner of a face being cut.
+#[derive(Clone, Copy)]
+struct Corner {
+    at: Vec3,
+    /// How far within the upper and the lower limit the slope there is.
+    room: [f64; 2],
+    place: Place,
+}
+/// Where on the surface a corner of a cut face is.
+#[derive(Clone, Copy)]
+enum Place {
+    Vertex(u32),
+    /// On an edge, this share of its length from its first vertex.
+    Edge((u32, u32), f64),
+    Inside,
+}
+impl Place {
+    /// The edge both are on, with where: neighbours round a cut face.
+    fn shared(self, other: Place) -> Option<((u32, u32), f64, f64)> {
+        let end = |v: u32, e: (u32, u32)| if v == e.0 { 0. } else { 1. };
+        match (self, other) {
+            (Place::Vertex(a), Place::Vertex(b)) => {
+                let e = ordered(a, b);
+                Some((e, end(a, e), end(b, e)))
+            }
+            (Place::Vertex(a), Place::Edge(e, t)) if a == e.0 || a == e.1 => {
+                Some((e, end(a, e), t))
+            }
+            (Place::Edge(e, t), Place::Vertex(b)) if b == e.0 || b == e.1 => {
+                Some((e, t, end(b, e)))
+            }
+            (Place::Edge(e, t), Place::Edge(f, u)) if e == f => Some((e, t, u)),
+            _ => None,
+        }
+    }
+}
+
 /// The surface's faces cut to where its slope (radians from the horizontal) is
 /// within `lo..hi`, along the line where the smooth surface they stand for has
 /// that slope.
 ///
 /// Whole faces, taken by their own slopes, end in teeth as long as the faces
-/// are, and every ring inward repeats them. The slope at a face's corners is
-/// that of `Drive::corner_normals`, the same for the faces that meet there
-/// without a crease, and even between them.
+/// are, and every ring inward repeats them. The slope is even between a face's
+/// corners (`corner_slopes`). It is put on the limit at a corner where it is
+/// nearly that, or where one of the faces there is: no slivers, and a plane at
+/// the limit is within it.
+///
+/// Faces beside a smooth edge are cut at one point of it, and so are those
+/// beside a crease that end the same way along it, at the farther of their
+/// two points: the edge of the area does not run along the crease. Where one
+/// face goes on past where the other is cut it gets that point too, and the
+/// surface stays closed as far as both go.
 pub(super) fn sloped(drive: &Drive, lo: f64, hi: f64) -> Vec<[Vec3; 3]> {
-    let mut out = vec![];
-    for (face, normals) in drive.t.iter().zip(&drive.corner_normals) {
-        let slopes = normals.map(|n| metallic::acos(n[2].clamp(-1., 1.)));
-        let mut kept: Vec<(u32, Vec3, f64)> = (0..3)
-            .map(|k| (face[k], drive.v[face[k] as usize], slopes[k]))
+    let rooms: Vec<[[f64; 2]; 3]> = corner_slopes(drive)
+        .iter()
+        .map(|corners| {
+            corners.map(|(slope, least, most)| {
+                let on = |limit: f64, room: f64| {
+                    let at = |s: f64, near: f64| (s - limit).abs() < near;
+                    if at(slope, SLOPE_ON_LINE)
+                        || room < 0. && (at(least, SLOPE_AT_LIMIT) || at(most, SLOPE_AT_LIMIT))
+                    {
+                        0.
+                    } else {
+                        room
+                    }
+                };
+                [on(hi, hi - slope), on(lo, slope - lo)]
+            })
+        })
+        .collect();
+    // Where a limit cuts an edge from one vertex to the other, as shares from
+    // its first: the first end kept, or the second.
+    let mut ends: HashMap<((u32, u32), usize, bool), f64> = HashMap::new();
+    for (face, room) in drive.t.iter().zip(&rooms) {
+        for k in 0..3 {
+            let (a, b) = (k, (k + 1) % 3);
+            let (a, b) = if face[a] < face[b] { (a, b) } else { (b, a) };
+            for limit in 0..2 {
+                let (ra, rb) = (room[a][limit], room[b][limit]);
+                if ra * rb < 0. {
+                    let x = ra / (ra - rb);
+                    let first = ra > 0.;
+                    ends.entry(((face[a], face[b]), limit, first))
+                        .and_modify(|y| *y = if first { y.max(x) } else { y.min(x) })
+                        .or_insert(x);
+                }
+            }
+        }
+    }
+    // Where each edge is cut.
+    let mut cuts: HashMap<(u32, u32), Vec<f64>> = HashMap::new();
+    let mut areas: Vec<Vec<Corner>> = vec![];
+    let along = |e: (u32, u32), t: f64| lerp(drive.v[e.0 as usize], drive.v[e.1 as usize], t);
+    for (face, room) in drive.t.iter().zip(&rooms) {
+        let mut kept: Vec<Corner> = (0..3)
+            .map(|k| Corner {
+                at: drive.v[face[k] as usize],
+                room: room[k],
+                place: Place::Vertex(face[k]),
+            })
             .collect();
-        for (limit, side) in [(hi, 1.), (lo, -1.)] {
-            // How far within the limit a corner is.
-            let room = |slope: f64| side * (limit - slope) + SLOPE_GUARD;
+        for limit in 0..2 {
             let mut next = Vec::with_capacity(kept.len() + 1);
             for (i, &a) in kept.iter().enumerate() {
                 let b = kept[(i + 1) % kept.len()];
-                if room(a.2) >= 0. {
+                let (ra, rb) = (a.room[limit], b.room[limit]);
+                if ra >= 0. {
                     next.push(a);
                 }
-                if room(a.2) * room(b.2) < 0. {
-                    // Worked out from the same end for both faces beside the
-                    // edge, and at that end when it is almost there.
-                    let (p, q) = if a.0 <= b.0 { (a, b) } else { (b, a) };
-                    let t = room(p.2) / (room(p.2) - room(q.2));
-                    let end = if t < ON_LINE {
-                        Some(p)
-                    } else if t > 1. - ON_LINE {
-                        Some(q)
-                    } else {
-                        None
+                if ra * rb < 0. {
+                    let mut t = ra / (ra - rb);
+                    let place = match a.place.shared(b.place) {
+                        Some((e, u, v)) => {
+                            let whole = (u - v).abs() == 1.;
+                            let mut x = ends
+                                .get(&(e, limit, (ra > 0.) == (u < v)))
+                                .copied()
+                                .filter(|_| whole)
+                                .unwrap_or(u + t * (v - u));
+                            // One point with another that is almost there.
+                            let found = cuts.entry(e).or_default();
+                            match found.iter().find(|&&y| (x - y).abs() < ON_LINE) {
+                                Some(&y) => x = y,
+                                None => found.push(x),
+                            }
+                            t = ((x - u) / (v - u)).clamp(0., 1.);
+                            Place::Edge(e, x)
+                        }
+                        None => Place::Inside,
                     };
-                    match end {
-                        Some(end) if room(end.2) >= 0. => {}
-                        Some(end) => next.push((end.0, end.1, limit)),
-                        None => next.push((NONE, lerp(p.1, q.1, t), limit)),
-                    }
+                    let mut room = std::array::from_fn(|k| a.room[k] + t * (b.room[k] - a.room[k]));
+                    room[limit] = 0.;
+                    let at = match place {
+                        Place::Edge(e, x) => along(e, x),
+                        _ => lerp(a.at, b.at, t),
+                    };
+                    next.push(Corner { at, room, place });
                 }
             }
             kept = next;
-            if kept.len() < 3 {
-                break;
+        }
+        if kept.len() >= 3 {
+            areas.push(kept);
+        }
+    }
+    let mut out = vec![];
+    for area in areas {
+        let mut round: Vec<Vec3> = vec![];
+        for (i, a) in area.iter().enumerate() {
+            round.push(a.at);
+            let b = &area[(i + 1) % area.len()];
+            if let Some((e, u, v)) = a.place.shared(b.place) {
+                let mut between: Vec<f64> = cuts
+                    .get(&e)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&x| x > u.min(v) && x < u.max(v))
+                    .collect();
+                between.sort_by(|x, y| {
+                    if u < v {
+                        x.total_cmp(y)
+                    } else {
+                        y.total_cmp(x)
+                    }
+                });
+                round.extend(between.into_iter().map(|x| along(e, x)));
             }
         }
-        for k in 1..kept.len().saturating_sub(1) {
-            let t = [kept[0].1, kept[k].1, kept[k + 1].1];
+        round.dedup();
+        if round.len() > 1 && round[0] == round[round.len() - 1] {
+            round.pop();
+        }
+        let mut push = |t: [Vec3; 3]| {
             let n = cross(sub(t[1], t[0]), sub(t[2], t[0]));
             let longest = (0..3)
                 .map(|i| norm(sub(t[(i + 1) % 3], t[i])))
                 .fold(0., f64::max);
-            if n[2] > 0. && norm(n) > 2. * drive.weld * longest {
+            // As `Drive` takes them.
+            if n[2] > 0. && norm(n) > drive.weld * longest {
                 out.push(t);
+            }
+        };
+        if round.len() == area.len() {
+            for k in 1..round.len().saturating_sub(1) {
+                push([round[0], round[k], round[k + 1]]);
+            }
+        } else if round.len() >= 3 {
+            // Some corners are on straight sides: about the middle.
+            let mut middle = [0.; 3];
+            for &p in &round {
+                middle = axpy(middle, 1. / round.len() as f64, p);
+            }
+            for k in 0..round.len() {
+                push([middle, round[k], round[(k + 1) % round.len()]]);
             }
         }
     }

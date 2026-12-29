@@ -3525,12 +3525,15 @@ between neighbouring turns is the stepover to within 0.001 mm; in the hollow
 99% of the cut is within 2.5% of it, and the widest is 6% over, in the half
 millimetre below the hollow's rim, where the ball rolls over the edge.
 
-Direction: the passes work inward, so the side of each pass further from the
-boundary is the surface still to cut. `cutting_sense` is `"climb"` (the
-default) or `"conventional"` with a clockwise spindle: that surface on the
-cutter's right or on its left, on every pass (round a dome, climb runs
-clockwise seen from above). Each pass is turned from the distance on both
-sides of it. Holding one sense means an open pass cannot be cut back along
+Direction: `cutting_sense` is `"climb"` (the default) or `"conventional"`
+with a clockwise spindle: the ball cuts on the right of its travel or on its
+left. The passes work inward, so on a floor it cuts on the side further from
+the boundary, and up a hill too: round a dome, climb runs clockwise seen from
+above. Down a pocket's slopes it cuts uphill of its axis, on the side of the
+wall, from a slope of about 9 degrees (taking the skin left to be a twentieth
+of its radius): climb runs counter-clockwise there, as a contour of the wall
+does, and clockwise on the floor. A pass runs one way, whichever suits the
+longer part of it. Holding one sense means an open pass cannot be cut back along
 the next one, so there are more links than `Geodesic` makes, which cuts
 either way; where a pass cannot be entered as it is turned (stock stands
 over its start and its path climbs from there) it is taken from another end
@@ -3833,9 +3836,9 @@ threshold 30, as the distance from the part to the ball at its nearest
 
 | | Left at 28 to 32 degrees | Left either side | Cut by both | Cutting |
 |---|---:|---:|---|---:|
-| `overlap_deg=5` | 0.023 | 0.022 to 0.026 | all of 25 to 35 degrees | 8,570 mm |
-| `overlap_deg=0` | 0.040 | 0.022 to 0.026 | nothing | 8,020 mm |
-| `overlap_deg=None` | 0.028 | 0.022 to 0.026 | nothing but the pass | 8,100 mm |
+| `overlap_deg=5` | 0.023 | 0.022 to 0.026 | all of 25 to 35 degrees | 8,710 mm |
+| `overlap_deg=0` | 0.035 | 0.022 to 0.026 | nothing | 8,160 mm |
+| `overlap_deg=None` | 0.026 | 0.022 to 0.026 | nothing but the pass | 8,340 mm, 107 of it along the dome's foot |
 
 The curve is found on the surface mesh, where the slope changes facet by
 facet, so the line where it is exactly the threshold wanders by a facet's

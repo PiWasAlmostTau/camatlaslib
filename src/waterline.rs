@@ -4543,6 +4543,7 @@ impl WaterlinePlan {
     /// two convex sets. Use the two grid axes and the segment normal; at
     /// the ends also enclose the cell in its circumdisk. In particular a
     /// high corner cannot disappear because its cell centre misses the ball.
+    #[allow(clippy::too_many_arguments)]
     fn stock_met(
         &self,
         stock: &Stock,

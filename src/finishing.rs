@@ -2526,7 +2526,7 @@ impl ParallelPlan {
                 let hi_xy = [spec.max_mm[0] + radius, spec.max_mm[1] + radius];
                 let mut work = SurfaceWork::default();
                 let grid = (radius / 4.).min((8. * radius * op.path_error_mm).sqrt());
-                let mut curves = pencil::slope_curves(
+                let curves = pencil::slope_curves(
                     &surface,
                     lo_xy,
                     hi_xy,
@@ -2554,8 +2554,13 @@ impl ParallelPlan {
                     &mut work,
                     cancel,
                 )?;
-                curves.extend(creases.into_iter().filter(|c| pencil::length(c) >= radius));
-                let curves = pencil::order(curves);
+                let creases: Vec<_> = creases
+                    .into_iter()
+                    .filter(|c| pencil::length(c) >= radius)
+                    .collect();
+                let mut ordered = pencil::order(creases);
+                ordered.extend(pencil::order(curves));
+                let curves = ordered;
                 let (kept, left) =
                     sieve.sift(curves, false, ahead.workers, &mut slope_work, cancel)?;
                 for (total, more) in skipped.iter_mut().zip(left) {

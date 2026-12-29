@@ -3383,8 +3383,8 @@ fn link(
     // Read at even steps along the pass, a stretch for each: the longer part
     // of the pass decides, as a pass runs one way. The side still to be cut
     // is read from the field a quarter stepover to the right and left of the
-    // contact in plan, and does not count where that does not say (off the
-    // drive surface, or on a ridge, as far from the seed on either side).
+    // contact in plan, and does not count where that does not say (on a
+    // ridge, as far from the seed on either side).
     if let Some((field, conventional)) = sense {
         let value = |q: [f64; 2]| -> Option<f64> {
             drive
@@ -3435,6 +3435,9 @@ fn link(
                     };
                     let uncut = match (beside(1.), beside(-1.)) {
                         (Some(a), Some(b)) if a != b => (a - b).signum(),
+                        // At the surface's own edge it goes on to one side.
+                        (Some(_), None) => 1.,
+                        (None, Some(_)) => -1.,
                         _ => 0.,
                     };
                     let across = n[0] * right[0] + n[1] * right[1];
@@ -4243,10 +4246,17 @@ impl Solver<'_> {
             let angle = metallic::acos(dot(na, nb).clamp(-1., 1.));
             let step = 2. * metallic::acos((1. - self.eps / self.r).clamp(-1., 1.));
             // Convex: the next contact lies below the incoming face's
-            // tangent plane (a concave crease folds instead; trim).
+            // tangent plane, and the last below the outgoing one's (a
+            // concave crease folds instead; trim). Where the pass runs
+            // along the crease on one side of the vertex, that contact is
+            // in both planes, and only the other one says.
+            let toward = |j: usize| {
+                let d = sub(path[j].0, cc);
+                scale(d, 1. / norm(d).max(1e-300))
+            };
             if angle > step
                 && angle < std::f64::consts::PI - 1e-9
-                && dot(na, sub(path[b].0, cc)) < 0.
+                && dot(na, toward(b)) + dot(nb, toward(a)) < 0.
             {
                 let k = (angle / step).ceil() as usize;
                 trace::line(|| {

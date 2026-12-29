@@ -117,6 +117,15 @@ class ScallopClimbsOnSlopesTest(unittest.TestCase):
             self.assertLess(sign * self.turning(moves, -0.1, 0.01), -300)
             self.assertLessEqual(lifts(moves), 3)
 
+    def test_the_outermost_ring_holds_the_sense_too(self):
+        # Beyond the part's edge there is nothing to read; what is left to cut is inside.
+        for sense, sign in (("climb", -1), ("conventional", 1)):
+            sheet = height_field(-8, 8, 4, lambda x, y: 0)
+            rings = camlib.Scallop("rings", ball(3), sheet, -2, 2, 30, cutting_sense=sense, **RAMPED)
+            cuts = cutting(run(rings, (-8, -8, -2), (8, 8, 1))[0])
+            edge = [(a, b) for a, b in cuts if min(max(abs(p[0]), abs(p[1])) for p in (a, b)) > 7.9]
+            self.assertGreater(sign * sum(a[0] * b[1] - b[0] * a[1] for a, b in edge), 200)
+
     def test_rings_up_a_hill_all_turn_one_way(self):
         rings = camlib.Scallop("rings", ball(3), self.dish(-1), -7, 1, 30, **RAMPED)
         moves = run(rings, (-16, -16, -7), (16, 16, 1))[0]
@@ -149,6 +158,32 @@ class ScallopAtASlopeLimitTest(unittest.TestCase):
             for t in np.arange(0, 6.2, 0.4)
         ]
         self.assertLess(left_over(cuts, 4, np.array(points)).max(), 0.1)
+
+    def test_a_coarse_mesh_with_sharp_bends_is_planned(self):
+        # Facets that meet at more than 30 degrees are cut each at a point of its own: the surface came apart there,
+        # and the rings were refused as a defect.
+        wave = height_field(-16, 16, 2, lambda x, y: 2.5 * math.cos(x / 3) * math.cos(y / 3.3))
+        part = camlib.SurfaceMesh(wave.triangles, 0.05)
+        for limit in (22, 26):
+            rings = camlib.Scallop("rings", ball(2), part, -4, 0.6, 30, slope_to_deg=limit, **RAMPED)
+            self.assertGreater(len(cutting(run(rings, (-16, -16, -4), (16, 16, 4))[0])), 100)
+
+    def test_a_plane_that_slopes_as_much_as_the_limit_is_cut(self):
+        # A floor, a plane of 45 degrees, and a wall of 70 on a short fillet, whose facets tip the plane's upper edge
+        # past the limit.
+        profile = [(-10, 0), (0, 0), (7, 7)]
+        for k in range(1, 6):
+            a = math.radians(45 + 5 * k)
+            profile.append((profile[-1][0] + 0.4 * math.cos(a), profile[-1][1] + 0.4 * math.sin(a)))
+        profile.append((profile[-1][0] + 1, profile[-1][1] + math.tan(math.radians(70))))
+        part = faces(*(((x, 0, z), (u, 0, w), (u, 20, w), (x, 20, z)) for (x, z), (u, w) in zip(profile, profile[1:])))
+        high = dict(RAMPED, feed_z_mm=18, retract_z_mm=22)
+        rings = camlib.Scallop(
+            "rings", ball(2), camlib.SurfaceMesh(part.triangles, 0.02), -1, 0.8, 30, slope_to_deg=45, **high
+        )
+        cuts = cutting(run(rings, (-10, 0, -1), (profile[-1][0], 20, 12.9))[0])
+        points = [(x, y, x) for x in (2, 3.5, 5, 6.5) for y in range(2, 19, 4)]
+        self.assertLess(left_over(cuts, 2, np.array(points)).max(), 0.07)
 
 
 class ScallopUpASteepWallTest(unittest.TestCase):
