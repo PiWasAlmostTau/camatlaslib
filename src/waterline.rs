@@ -1169,6 +1169,8 @@ pub struct WaterlinePlan {
     schedule: Vec<LevelSlot>,
     /// Position in `schedule`.
     slot: usize,
+    /// The levels that kept something to cut (`plan_pieces`).
+    kept: std::collections::HashSet<usize>,
     profile: Option<ProfileMotion>,
     finished_loops: usize,
     drained: bool,
@@ -1337,6 +1339,9 @@ struct LevelSlot {
     /// (`tight_fillets`), so a sample past `keep_below` is also kept where the
     /// level above leaves too high a ridge there.
     fillet: bool,
+    /// Sub-levels only: planned for such roundings alone, so of no use where
+    /// the sub-level it halves a gap of was not needed (`plan_pieces`).
+    only_fillet: bool,
 }
 
 /// Where two facets form part of a rounding (a concave one, curved on the way
@@ -1344,8 +1349,12 @@ struct LevelSlot {
 struct TightFillet {
     /// The tip heights the ball touches it at.
     tips: (f64, f64),
-    /// Levels a spacing P apart leave a ridge `P * P * ridge` high in it.
+    /// Levels a spacing P apart leave a ridge `P * P * ridge` high in it,
     ridge: f64,
+    /// and never one higher than this: of radius F, `F - radius` times 1 -
+    /// cos 45 degrees, where the ball's contact turns a right angle between
+    /// the two.
+    highest: f64,
 }
 /// The roundings a ball of `radius` leaves higher ridges in than on a flat
 /// face of the same slope. In one of radius F the contact goes `F / (F -
@@ -1414,6 +1423,7 @@ fn tight_fillets(triangles: &[[[f64; 3]; 3]], radius: f64) -> Vec<TightFillet> {
                     high - radius * (1. - m[2].max(n[2])),
                 ),
                 ridge: 1. / (8. * sin2 * radius * (1. - fill.min(0.98))),
+                highest: 0.3 * radius * (1. / fill - 1.).max(0.),
             });
         }
     }
@@ -2513,6 +2523,7 @@ impl WaterlinePlan {
                 last_main: i + 1 == levels,
                 keep_below: f64::INFINITY,
                 fillet: false,
+                only_fillet: false,
             })
             .collect();
         // In-between levels on shallow slopes (#46), ball end mills only. On
@@ -2613,7 +2624,8 @@ impl WaterlinePlan {
                 // whatever its slope.
                 let mut fillet = vec![false; gaps * k_max];
                 let ridge = scallop + 2. * op.contour_error_mm;
-                for f in tight_fillets(&op.surface.triangles, radius) {
+                let tight = tight_fillets(&op.surface.triangles, radius);
+                for f in tight.iter().filter(|f| f.highest > ridge) {
                     let start = main_z.partition_point(|&z| z >= f.tips.1).saturating_sub(1);
                     let end = main_z.partition_point(|&z| z > f.tips.0).min(gaps);
                     for gap in start..end {
@@ -2637,7 +2649,9 @@ impl WaterlinePlan {
                         // sin(tg) < P / D - 1e-9, P the parent spacing of
                         // this gap (#46).
                         let keep_below = (za - zb) / 2f64.powi(k as i32 - 1) / d - 1e-9;
-                        if !fillet && slope_floor.is_some_and(|floor| keep_below <= floor) {
+                        let sloped = eligible[(k - 1) * gaps + gap]
+                            && slope_floor.is_none_or(|floor| keep_below > floor);
+                        if !sloped && !fillet {
                             continue;
                         }
                         let mut j = 1;
@@ -2649,6 +2663,7 @@ impl WaterlinePlan {
                                 last_main: false,
                                 keep_below,
                                 fillet,
+                                only_fillet: !sloped,
                             });
                             j += 2;
                         }
@@ -2808,6 +2823,7 @@ impl WaterlinePlan {
             lift_split: None,
             schedule,
             slot: 0,
+            kept: Default::default(),
             profile: None,
             finished_loops: 0,
             drained: false,
@@ -2845,6 +2861,20 @@ impl WaterlinePlan {
     /// Contours of the current level. Upcoming levels are computed in an
     /// ordered parallel batch (one per core, twice over) and consumed in order;
     /// each is identical to a serial computation.
+    /// Whether a level is to be planned. A sub-level for roundings alone is
+    /// not where the sub-level between whose gap's ends and the middle it lies
+    /// kept nothing: at half that spacing the ridge is a quarter as high.
+    fn needed(&self, slot: usize) -> bool {
+        let level = &self.schedule[slot];
+        if !level.only_fillet || level.depth < 2 {
+            return true;
+        }
+        let apart = |s: &LevelSlot| (s.z - level.z).abs();
+        let half = (self.schedule[..slot].iter().enumerate())
+            .filter(|(_, s)| s.depth + 1 == level.depth)
+            .min_by(|(_, a), (_, b)| apart(a).total_cmp(&apart(b)));
+        half.is_none_or(|(i, _)| self.kept.contains(&i))
+    }
     fn next_contours(&mut self, cancel: &impl CancelSignal) -> Result<WaterlineContours, String> {
         if let Some(contours) = self.prefetched.pop_front() {
             return Ok(contours);
@@ -2856,13 +2886,20 @@ impl WaterlinePlan {
         // a batch of two per core, one thread each.
         let quad = self.op.contour_method == ContourMethod::QuadTree;
         let batch = if quad { workers } else { 2 * workers };
-        let end = (self.slot + batch).min(self.schedule.len());
+        // Levels of one depth at a time: which of the next are needed is not
+        // known before.
+        let depth = self.schedule[self.slot].depth;
+        let levels: Vec<usize> = (self.slot..self.schedule.len())
+            .take_while(|&i| self.schedule[i].depth == depth)
+            .filter(|&i| self.needed(i))
+            .take(batch)
+            .collect();
         let inner = if quad {
-            (workers / (end - self.slot).max(1)).max(1)
+            (workers / levels.len().max(1)).max(1)
         } else {
             1
         };
-        let jobs: Vec<_> = (self.slot..end)
+        let jobs: Vec<_> = (levels.into_iter())
             .map(|i| {
                 let slot = &self.schedule[i];
                 (slot.z, self.contour_options(slot.z))
@@ -3168,15 +3205,23 @@ impl WaterlinePlan {
         let mut rings: Vec<Vec<[f64; 2]>> = vec![];
         let mut ring_slots: Vec<usize> = vec![];
         let mut pieces: Vec<Piece> = vec![];
+        // The main levels first, then the sub-levels depth by depth: whether
+        // the finer ones are needed shows from the coarser.
+        self.schedule.sort_by_key(|s| s.depth);
         while self.slot < self.schedule.len() {
             cancelled(cancel)?;
+            if !self.needed(self.slot) {
+                self.slot += 1;
+                continue;
+            }
             let depth = self.schedule[self.slot].depth;
             let keep_below = self.schedule[self.slot].keep_below;
             // The contours of the level this one is halfway down from.
+            let here = &self.schedule[self.slot];
             let parent = (0..self.slot)
-                .rev()
-                .find(|&s| self.schedule[s].depth < depth);
-            let parent = parent.filter(|_| self.schedule[self.slot].fillet);
+                .filter(|&s| here.fillet && self.schedule[s].z > here.z)
+                .filter(|&s| self.schedule[s].depth < depth)
+                .min_by(|&a, &b| self.schedule[a].z.total_cmp(&self.schedule[b].z));
             let parent: Option<(f64, Vec<Vec<[f64; 2]>>)> = parent.map(|s| {
                 let of = (0..rings.len()).filter(|&r| ring_slots[r] == s);
                 (
@@ -3526,6 +3571,9 @@ impl WaterlinePlan {
             } else {
                 self.report.scallop_levels += 1;
             }
+            if !loops.is_empty() {
+                self.kept.insert(self.slot);
+            }
             pieces.extend(loops.into_iter().map(|(ring, strokes)| Piece {
                 z,
                 ring,
@@ -3534,6 +3582,22 @@ impl WaterlinePlan {
             }));
             self.slot += 1;
         }
+        // From top to bottom again.
+        let height = |s: usize| self.schedule[s].z;
+        let mut order: Vec<usize> = (0..rings.len()).collect();
+        order.sort_by(|&a, &b| height(ring_slots[b]).total_cmp(&height(ring_slots[a])));
+        let mut place = vec![0; rings.len()];
+        for (new, &old) in order.iter().enumerate() {
+            place[old] = new;
+        }
+        let ring_slots: Vec<usize> = order.iter().map(|&r| ring_slots[r]).collect();
+        let rings: Vec<_> = (order.iter())
+            .map(|&r| std::mem::take(&mut rings[r]))
+            .collect();
+        for piece in &mut pieces {
+            piece.ring = place[piece.ring];
+        }
+        pieces.sort_by(|a, b| b.z.total_cmp(&a.z));
         let stacks = build_stacks(&rings, &ring_slots, &pieces, self.op.reverse);
         Ok(Emission {
             pieces,
