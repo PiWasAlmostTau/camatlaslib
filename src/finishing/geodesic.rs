@@ -37,9 +37,12 @@
 //!   hidden. Nothing is rescaled to fit. The scallop given is a
 //!   flat-surface estimate from the spacing (labelled as such); the
 //!   material check, not this estimate, decides residual stock.
+mod clip;
 mod exact;
 mod remesh;
 mod trace;
+
+pub(crate) use clip::Margin;
 
 use super::patterns::GeodesicSeed;
 use crate::{
@@ -153,6 +156,52 @@ pub struct GeodesicReport {
     /// ball-centre surface they were planned on, [min, mean, max] mm
     /// (`spacing_mm` is then the contact spacing it produces).
     pub centre_spacing_mm: Option<[f64; 3]>,
+}
+
+/// Vertices within a binary64-scale tolerance are one, or within a
+/// thousandth of the mesh's declared surface error (points that close are
+/// one point of the surface it samples; a tessellator's pole can leave a
+/// micrometre seam of slivers).
+fn weld_tolerance(mesh: &SurfaceMesh) -> f64 {
+    (1e-9 * extent(mesh)).max(1e-3 * mesh.surface_error_mm)
+}
+/// The largest coordinate, at least 1.
+fn extent(mesh: &SurfaceMesh) -> f64 {
+    let points = mesh.triangles.iter().flatten().flatten();
+    points.fold(1f64, |m, v| m.max(v.abs()))
+}
+/// Points within a tolerance of one already met are that point.
+struct Welder {
+    tolerance: f64,
+    index: HashMap<[i64; 3], u32>,
+    points: Vec<Vec3>,
+}
+impl Welder {
+    fn new(tolerance: f64) -> Self {
+        Self {
+            tolerance,
+            index: HashMap::new(),
+            points: vec![],
+        }
+    }
+    fn id(&mut self, p: Vec3) -> u32 {
+        let k = [0, 1, 2].map(|k| (p[k] / self.tolerance).round() as i64);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(&i) = self.index.get(&[k[0] + dx, k[1] + dy, k[2] + dz])
+                        && norm(sub(self.points[i as usize], p)) <= self.tolerance
+                    {
+                        return i;
+                    }
+                }
+            }
+        }
+        let i = self.points.len() as u32;
+        self.points.push(p);
+        self.index.insert(k, i);
+        i
+    }
 }
 
 fn sub(a: Vec3, b: Vec3) -> Vec3 {
@@ -412,38 +461,8 @@ impl Drive {
         flat_size: Option<f64>,
         cancel: &impl CancelSignal,
     ) -> Result<Self, String> {
-        // Weld: vertices within a binary64-scale tolerance are one, or
-        // within a thousandth of the mesh's declared surface error (points
-        // that close are one point of the surface it samples; a
-        // tessellator's pole can leave a micrometre seam of slivers).
-        let scale = mesh
-            .triangles
-            .iter()
-            .flatten()
-            .flatten()
-            .fold(1f64, |m, v| m.max(v.abs()));
-        let tol = (1e-9 * scale).max(1e-3 * mesh.surface_error_mm);
-        let key = |p: Vec3| [0, 1, 2].map(|k| (p[k] / tol).round() as i64);
-        let mut index: HashMap<[i64; 3], u32> = HashMap::new();
-        let mut v: Vec<Vec3> = vec![];
-        let mut weld = |p: Vec3, v: &mut Vec<Vec3>| -> u32 {
-            let k = key(p);
-            for dx in -1..=1 {
-                for dy in -1..=1 {
-                    for dz in -1..=1 {
-                        if let Some(&i) = index.get(&[k[0] + dx, k[1] + dy, k[2] + dz])
-                            && norm(sub(v[i as usize], p)) <= tol
-                        {
-                            return i;
-                        }
-                    }
-                }
-            }
-            let i = v.len() as u32;
-            v.push(p);
-            index.insert(k, i);
-            i
-        };
+        let tol = weld_tolerance(mesh);
+        let mut welder = Welder::new(tol);
         let mut t: Vec<[u32; 3]> = vec![];
         let mut degenerate: Vec<Vec3> = vec![];
         // Triangles that do not face up, with their widths (their least
@@ -454,7 +473,7 @@ impl Drive {
             if k % 65536 == 0 && cancel.is_cancelled() {
                 return Err("geodesic planning cancelled".into());
             }
-            let ids = tri.map(|p| weld(p, &mut v));
+            let ids = tri.map(|p| welder.id(p));
             if ids[0] == ids[1] || ids[1] == ids[2] || ids[0] == ids[2] {
                 continue;
             }
@@ -483,6 +502,7 @@ impl Drive {
                 others.push((ids, norm(n) / longest));
             }
         }
+        let mut v = welder.points;
         if t.is_empty() {
             return Err("geodesic finishing: the target has no upward-facing surface".into());
         }
@@ -2473,7 +2493,10 @@ pub(crate) fn contact_paths(
 }
 
 /// Geodesic passes (XY polylines of the ball centre), from the seed
-/// outward, and the verification report.
+/// outward, and the verification report. `within`: the machining limits'
+/// margin at a ball's centre, and the least at which a pass is still kept; a boundary seed's
+/// passes are then offsets of what the limits leave of the drive surface
+/// (`clip::allowed`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn passes(
     mesh: &SurfaceMesh,
@@ -2485,6 +2508,7 @@ pub(crate) fn passes(
     seed: &GeodesicSeed,
     tool_centre: bool,
     slopes: Option<(f64, f64)>,
+    within: Option<(&Margin, f64)>,
     sense: Option<bool>,
     work: &mut SurfaceWork,
     cancel: &impl CancelSignal,
@@ -2520,10 +2544,48 @@ pub(crate) fn passes(
             &limited
         }
     };
-    let drive = Drive::build_sized(mesh, Some(FLAT_SIZE_STEPOVERS * stepover), cancel)?;
+    let size = Some(FLAT_SIZE_STEPOVERS * stepover);
+    let build = |mesh: &SurfaceMesh| Drive::build_sized(mesh, size, cancel);
+    let mut inside = None;
+    if let Some((margin, least)) = within.filter(|_| matches!(seed, GeodesicSeed::Boundary)) {
+        let weld = weld_tolerance(mesh);
+        let cut = clip::allowed(
+            &mesh.triangles,
+            weld,
+            contact_radius,
+            stepover,
+            margin,
+            least,
+            cancel,
+        )
+        .and_then(|triangles| {
+            let mesh = SurfaceMesh {
+                triangles: std::sync::Arc::new(triangles),
+                ..mesh.clone()
+            };
+            Ok((build(&mesh)?, mesh))
+        });
+        match cut {
+            Ok(cut) => inside = Some(cut),
+            Err(e) if cancel.is_cancelled() => return Err(e),
+            // Nothing of the faces is inside, or the cut left a face too
+            // thin to plan on, or too many: the passes over all of them, cut
+            // to the limits afterwards.
+            Err(e) => trace::line(|| format!("not planned inside the limits: {e}")),
+        }
+    }
+    let whole = mesh;
+    let (drive, mesh) = match &inside {
+        Some((_, mesh)) => (None, mesh),
+        None => (Some(build(whole)?), whole),
+    };
+    let drive = match &drive {
+        Some(drive) => drive,
+        None => &inside.as_ref().unwrap().0,
+    };
     if tool_centre {
         return centre_mode(
-            &drive,
+            drive,
             mesh,
             surface,
             stepover,
@@ -2542,11 +2604,11 @@ pub(crate) fn passes(
         levels,
         caps,
         coverage,
-    } = plan(&drive, seed, stepover, path_error, cancel)?;
+    } = plan(drive, seed, stepover, path_error, cancel)?;
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
     // Cutter positions, solved so each achieved contact lies on its level.
     let solver = Solver {
-        drive: &drive,
+        drive,
         field: &field,
         surface,
         r: contact_radius,
@@ -2669,7 +2731,7 @@ pub(crate) fn passes(
         }
     }
     let checked = Checked {
-        drive: &drive,
+        drive,
         planned: &field,
         surface,
         stepover,
@@ -2698,7 +2760,7 @@ pub(crate) fn passes(
         }
     }
     let (linked, stay_down) = link(
-        &drive,
+        drive,
         surface,
         contact_radius,
         stepover,
@@ -3371,6 +3433,8 @@ fn link(
         pool.push((*k, path));
     }
     pool.extend(loose.into_iter().map(|p| (usize::MAX, p)));
+    // A ring drawn together to one point cuts nothing and has no direction.
+    pool.retain(|(_, p)| p.iter().any(|&q| d2(q, p[0]) > 1e-18));
     let is_closed = |p: &[[f64; 2]]| p.len() > 2 && d2(p[0], p[p.len() - 1]) < 1e-18;
     // Where a pass would be entered from `at`, and how far: a closed pass
     // anywhere, an open one at either end.
@@ -3515,7 +3579,7 @@ fn link(
         return Ok((out, down));
     };
     out.push(orient(pool.remove(first).1, None, None));
-    let mut trimmed = false;
+    let (mut trimmed, mut spliced) = (false, false);
     while !pool.is_empty() {
         // Once only fill and centre passes remain (every level pass is cut,
         // with its links): each is cut only where nothing already cut runs
@@ -3647,6 +3711,26 @@ fn link(
                 done = true;
             }
         }
+        // Only fill and centre passes left, and none starts where this one
+        // ends: each is cut from the pass it completes, out and back.
+        if !done && !spliced && pool.iter().all(|p| p.0 == usize::MAX) {
+            spliced = true;
+            let mut left = vec![];
+            for (k, piece) in std::mem::take(&mut pool) {
+                if cancel.is_cancelled() {
+                    return Err("geodesic planning cancelled".into());
+                }
+                if splice(&mut out, &piece, SPLICED_STEPOVERS * stepover, |a, b| {
+                    down_link(a, b, work)
+                })? {
+                    down += 1;
+                } else {
+                    left.push((k, piece));
+                }
+            }
+            pool = left;
+            continue;
+        }
         if !done {
             let i = cands[0].1;
             let next = orient(pool.remove(i).1, Some(at), None);
@@ -3671,9 +3755,81 @@ fn link(
                 _ => kept.push(p),
             }
         }
+        // Rounding round a ring about an axis can halve a coordinate until
+        // it is no length at all, which no query takes (`valid_point`).
+        for x in kept.iter_mut().flatten() {
+            if x.abs() < 1e-12 {
+                *x = 0.;
+            }
+        }
         *path = kept;
     }
     Ok((out, down))
+}
+
+/// The longest fill pass cut out and back rather than entered and left on its
+/// own, in stepovers.
+const SPLICED_STEPOVERS: f64 = 40.;
+
+/// Cut `piece` from the nearest point of a path in `paths` to an end of it:
+/// out along it, and back straight where `joined` says that stays down, or
+/// the way it came. False, with nothing changed, where it is longer than
+/// `most` or the way to it does not stay down.
+fn splice(
+    paths: &mut [Vec<[f64; 2]>],
+    piece: &[[f64; 2]],
+    most: f64,
+    mut joined: impl FnMut([f64; 2], [f64; 2]) -> Result<bool, String>,
+) -> Result<bool, String> {
+    let length: f64 = piece
+        .windows(2)
+        .map(|w| metallic::hypot(w[1][0] - w[0][0], w[1][1] - w[0][1]))
+        .sum();
+    if piece.len() < 2 || length > most {
+        return Ok(false);
+    }
+    // The nearest point: its distance, path, segment and place, and whether
+    // it is nearest the piece's end.
+    let mut best: Option<(f64, usize, usize, [f64; 2], bool)> = None;
+    for (end, q) in [(false, piece[0]), (true, piece[piece.len() - 1])] {
+        for (i, path) in paths.iter().enumerate() {
+            for (j, w) in path.windows(2).enumerate() {
+                let u = [w[1][0] - w[0][0], w[1][1] - w[0][1]];
+                let v = [q[0] - w[0][0], q[1] - w[0][1]];
+                let uu = u[0] * u[0] + u[1] * u[1];
+                let t = if uu > 0. {
+                    ((u[0] * v[0] + u[1] * v[1]) / uu).clamp(0., 1.)
+                } else {
+                    0.
+                };
+                let d = metallic::hypot(v[0] - t * u[0], v[1] - t * u[1]);
+                if best.is_none_or(|b| d < b.0) {
+                    best = Some((d, i, j, [w[0][0] + t * u[0], w[0][1] + t * u[1]], end));
+                }
+            }
+        }
+    }
+    let Some((_, i, j, at, end)) = best else {
+        return Ok(false);
+    };
+    let mut way = piece.to_vec();
+    if end {
+        way.reverse();
+    }
+    if !joined(at, way[0])? {
+        return Ok(false);
+    }
+    if !joined(way[way.len() - 1], at)? {
+        way.extend(piece_back(&way));
+    }
+    way.insert(0, at);
+    way.push(at);
+    paths[i].splice(j + 1..j + 1, way);
+    Ok(true)
+}
+/// The points of a way back along `way` from its end.
+fn piece_back(way: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    way.iter().rev().skip(1).copied().collect()
 }
 
 /// The parts of `extras` not already cut: each sampled an eighth of a
@@ -4506,6 +4662,33 @@ mod tests {
             assert_eq!(error, "geodesic planning cancelled");
             assert_eq!(calls.get(), after + 1, "stop at the first cancelled poll");
         }
+    }
+
+    #[test]
+    fn a_fill_is_cut_out_and_back_from_the_pass_beside_it() {
+        let ring = vec![[0., 0.], [10., 0.], [10., 10.]];
+        let fill = vec![[4., 5.], [4., 3.], [4., 1.]];
+        let near = |a: [f64; 2], b: [f64; 2]| Ok((a[0] - b[0]).hypot(a[1] - b[1]) < 1.5);
+        let mut paths = vec![ring.clone()];
+        assert!(!splice(&mut paths, &fill, 3., near).unwrap());
+        assert!(!splice(&mut paths, &fill, 9., |_, _| Ok(false)).unwrap());
+        assert_eq!(paths[0], ring);
+        assert!(splice(&mut paths, &fill, 9., near).unwrap());
+        assert_eq!(
+            paths[0],
+            [
+                [0., 0.],
+                [4., 0.],
+                [4., 1.],
+                [4., 3.],
+                [4., 5.],
+                [4., 3.],
+                [4., 1.],
+                [4., 0.],
+                [10., 0.],
+                [10., 10.]
+            ]
+        );
     }
 
     #[test]

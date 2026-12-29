@@ -304,5 +304,24 @@ class PassesNoEntryReachesTest(unittest.TestCase):
         self.assertGreater(report["retaken_passes"], 0)
 
 
+class RampOntoABentPassTest(unittest.TestCase):
+    def test_the_way_to_the_ramp_follows_the_pass_round_a_clamp(self):
+        # A pass round three sides of a clamp. The ramp down it is 23 mm long and comes back towards the entry, so it
+        # starts on the far side: the tool went straight there, through the clamp, at the stock's top.
+        plate = faces(((-30, -30, 0), (30, -30, 0), (30, 30, 0), (-30, 30, 0)))
+        bend = camlib.TracePath((-9, 6), tuple(camlib.TraceLine(p) for p in ((-9, -9), (9, -9), (9, 20))))
+        clamp = PlanarRegion("clamp", (Component(Boundary.polygon(((-4, -4), (4, -4), (4, 12), (-4, 12)))),), 1e-4)
+        groove = camlib.Project("bend", ball(3), plate, -2, 30, paths=(bend,), entry=camlib.RampEntry(5), **COMMON)
+        moves = run(groove, (-30, -30, -2), (30, 30, 2), camlib.Limits(avoid=(camlib.AvoidArea(clamp, 10),)))[0]
+        self.assertTrue(cutting(moves))
+        for move in moves:
+            a, b = move["curve"]["start"], move["curve"]["end"]
+            for k in range(41):
+                x, y, z = (p + k / 40 * (q - p) for p, q in zip(a, b))
+                if z < 10 - 1e-6:
+                    away = math.hypot(max(-4 - x, x - 4, 0), max(-4 - y, y - 12, 0))
+                    self.assertGreater(away, 3 - 1e-3, (move["kind"], x, y, z))
+
+
 if __name__ == "__main__":
     unittest.main()

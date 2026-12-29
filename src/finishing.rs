@@ -1032,6 +1032,25 @@ pub(crate) fn filter_runs(
     filter_runs_by::<1>(passes, spacing, |p| Ok((!keep(p)?).then_some(0))).map(|(runs, _)| runs)
 }
 
+/// The vertices of `way` between its start and where it first comes within
+/// `tolerance` of `end`; none where it never does.
+fn way_to(way: &[[f64; 2]], end: [f64; 2], tolerance: f64) -> Vec<[f64; 2]> {
+    let near = |w: &[[f64; 2]]| {
+        let u = [w[1][0] - w[0][0], w[1][1] - w[0][1]];
+        let v = [end[0] - w[0][0], end[1] - w[0][1]];
+        let uu = u[0] * u[0] + u[1] * u[1];
+        let t = if uu > 0. {
+            ((u[0] * v[0] + u[1] * v[1]) / uu).clamp(0., 1.)
+        } else {
+            0.
+        };
+        (v[0] - t * u[0]).hypot(v[1] - t * u[1]) <= tolerance
+    };
+    way.windows(2)
+        .position(near)
+        .map_or(vec![], |k| way[1..=k].to_vec())
+}
+
 /// Join passes whose ends are within `within` of each other (#693, #23).
 ///
 /// Every pass is otherwise left by a retract and the next entered from
@@ -1043,19 +1062,26 @@ pub(crate) fn filter_runs(
 /// holds at every point of it `spacing` apart (the slope limits and the
 /// machining limits hold on a link as on a pass).
 ///
-/// `reorder` (passes that may be cut either way, in any order: the rows of
-/// a to-and-fro raster): after each pass the next is the one with an end
-/// nearest, taken from that end, a pass that can be linked before one that
-/// cannot. Rows cut into pieces by slope limits are then cut piece by piece
+/// `LinkOrder::NearestEitherWay` (passes that may be cut either way, in any
+/// order: the rows of a to-and-fro raster): after each pass the next is the
+/// one with an end nearest, taken from that end, a pass that can be linked
+/// before one that cannot. `LinkOrder::Nearest` is the same by their starts
+/// alone, for passes that hold a cutting sense. Rows cut into pieces by slope limits are then cut piece by piece
 /// down one side of what divides them and back up the other, not row by row
 /// across it. Otherwise the passes keep their order and direction, and one
 /// is linked to the next where their ends are near.
 ///
 /// Returns the passes and how many were joined to the one before.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum LinkOrder {
+    AsGiven,
+    Nearest,
+    NearestEitherWay,
+}
 pub(crate) fn link_passes(
     mut passes: Vec<Pass>,
     within: f64,
-    reorder: bool,
+    order: LinkOrder,
     spacing: f64,
     mut open: impl FnMut([f64; 2]) -> Result<bool, String>,
     cancel: &impl CancelSignal,
@@ -1089,13 +1115,16 @@ pub(crate) fn link_passes(
         };
         let at = last[last.len() - 1];
         let mut linked = clear(at, next[0])?;
-        if reorder {
+        if order != LinkOrder::AsGiven {
             // The nearest end among the passes left, first among those a
             // link reaches. (`next` is the first of them and is put back.)
             rest.push_front(next);
             let mut best: Option<(bool, f64, usize, bool)> = None;
             for (i, pass) in rest.iter().enumerate() {
                 for (reverse, end) in [(false, pass[0]), (true, pass[pass.len() - 1])] {
+                    if reverse && order != LinkOrder::NearestEitherWay {
+                        continue;
+                    }
                     let gap = d(at, end);
                     // Only a candidate that could beat the best is tested.
                     let reach = gap <= within
@@ -2118,6 +2147,33 @@ impl ParallelPlan {
         let flat_scratch = flat
             .as_ref()
             .map_or_else(Scratch::default, FlatContact::scratch);
+        let region_limits = op
+            .limits
+            .as_ref()
+            .filter(|l| !l.is_empty())
+            .map(|l| crate::limits::PreparedLimits::new(l, radius, op.tolerance_mm))
+            .transpose()?;
+        if let Some(by) = op.contain_by.filter(|b| *b != ContainBy::Cutter) {
+            if !region_limits.as_ref().is_some_and(|l| l.has_containment()) {
+                return Err(format!(
+                    "contain_by {by:?} says what a containment holds in, but this operation has none: give limits with contain=, or leave contain_by out"
+                ));
+            }
+            if by == ContainBy::Contact && !matches!(cutter.shape, CutterShape::Ball) {
+                return Err("contain_by contact needs a ball end mill (its contact point is where it touches the part); use contain_by center".into());
+            }
+        }
+        // Offsets are planned over what the limits leave of the faces, to a
+        // little inside of where the samples of a pass are still kept (half
+        // their spacing).
+        let keep = 0.75 * (op.stepover_mm / 2.).min(radius / 4.);
+        let inside = region_limits.as_ref().map(|l| {
+            let by = op.contain_by.unwrap_or_default();
+            move |[x, y, z]: [f64; 3], [u, v, _]: [f64; 3]| {
+                sieve::margin(l, by, [x, y], [u, v], z - radius)
+            }
+        });
+        let inside = inside.as_ref().map(|f| (f as &geodesic::Margin, keep));
         let mut geodesic_report = None;
         let conventional = op.cutting_sense == Some(crate::adaptive::CuttingSense::Conventional);
         if matches!(op.pattern, FinishPattern::Scallop) {
@@ -2141,6 +2197,7 @@ impl ParallelPlan {
                 &GeodesicSeed::Boundary,
                 false,
                 limits.take(),
+                inside,
                 Some(conventional),
                 &mut slope_work,
                 cancel,
@@ -2179,6 +2236,7 @@ impl ParallelPlan {
                 seed,
                 *tool_centre,
                 limits.take(),
+                inside,
                 None,
                 &mut slope_work,
                 cancel,
@@ -2294,22 +2352,6 @@ impl ParallelPlan {
             Some(rest) => Some(rest),
             None => rest_map(&op, mesh, stock, radius, axial, guard, cancel)?,
         };
-        let region_limits = op
-            .limits
-            .as_ref()
-            .filter(|l| !l.is_empty())
-            .map(|l| crate::limits::PreparedLimits::new(l, radius, op.tolerance_mm))
-            .transpose()?;
-        if let Some(by) = op.contain_by.filter(|b| *b != ContainBy::Cutter) {
-            if !region_limits.as_ref().is_some_and(|l| l.has_containment()) {
-                return Err(format!(
-                    "contain_by {by:?} says what a containment holds in, but this operation has none: give limits with contain=, or leave contain_by out"
-                ));
-            }
-            if by == ContainBy::Contact && !matches!(cutter.shape, CutterShape::Ball) {
-                return Err("contain_by contact needs a ball end mill (its contact point is where it touches the part); use contain_by center".into());
-            }
-        }
         // #613: stretches where the cutter is proven above the original
         // stock top cut nothing. Only facets that can rise above it matter;
         // with none (the usual finish to size) the passes are unchanged.
@@ -2321,6 +2363,14 @@ impl ParallelPlan {
                 t.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max) + air_raise > air_top
             });
         let limited = limits.is_some() || rest.is_some() || region_limits.is_some();
+        // Offsets link their own passes; what the limits cut out of those is
+        // linked again below.
+        let offsets = matches!(
+            op.pattern,
+            FinishPattern::Scallop
+                | FinishPattern::ScallopIntrinsic
+                | FinishPattern::Geodesic { .. }
+        );
         let link_within = match op.link_within_mm {
             // To-and-fro rows are linked unless told otherwise (#39): a row
             // ends a stepover from where the next begins, and the cut along
@@ -2331,6 +2381,7 @@ impl ParallelPlan {
             None if op.pattern.is_raster() && !op.one_way && op.stepover_mm > 0. => {
                 Some(default_link_mm(op.stepover_mm, radius))
             }
+            None if offsets && limited => Some(default_link_mm(op.stepover_mm, radius)),
             None => None,
             // 0 turns it off: every pass entered and left on its own.
             Some(0.) => None,
@@ -2357,7 +2408,13 @@ impl ParallelPlan {
         };
         // Rows that may be cut either way are also cut in the order that
         // travels least; other patterns keep their order and direction.
-        let link_reorder = op.pattern.is_raster() && !op.one_way;
+        let link_order = match op.pattern {
+            // Offsets with a cutting sense keep it.
+            FinishPattern::Scallop | FinishPattern::ScallopIntrinsic => LinkOrder::Nearest,
+            FinishPattern::Geodesic { .. } => LinkOrder::NearestEitherWay,
+            _ if op.pattern.is_raster() && !op.one_way => LinkOrder::NearestEitherWay,
+            _ => LinkOrder::AsGiven,
+        };
         let mut linked_passes = None;
         let raster_passes = op.pattern.is_raster()
             && angle.is_none()
@@ -2416,7 +2473,7 @@ impl ParallelPlan {
                     .collect()
             };
             let (joined, links) =
-                link_passes(passes, within, link_reorder, spacing, |_| Ok(true), cancel)?;
+                link_passes(passes, within, link_order, spacing, |_| Ok(true), cancel)?;
             passes = joined;
             linked_passes = Some(links);
             if !pieces.is_empty() {
@@ -2451,7 +2508,7 @@ impl ParallelPlan {
                 let (joined, links) = link_passes(
                     passes,
                     within,
-                    link_reorder,
+                    link_order,
                     spacing,
                     |p| {
                         let mut near = None;
@@ -3382,14 +3439,14 @@ impl ParallelPlan {
             ramp.zigzag(&chain, top, entry)
                 .map_err(|why| format!("{which}: {why}"))
         };
-        let (curves, top) = match along {
-            Ok(curves) => (curves, top),
+        let (curves, top, way) = match along {
+            Ok(curves) => (curves, top, &line[..]),
             // A pass too short to ramp on, or to reverse a ramp on (#586):
             // entered along its lead-in line instead, where that fits.
             Err(refusal) => match self.lead_in_ramp(stock, &line, entry, excess, ramp, cancel)? {
-                Some(found) => {
+                Some((curves, top)) => {
                     self.report.lead_in_ramps += 1;
-                    found
+                    (curves, top, &[][..])
                 }
                 None => {
                     return Err(format!(
@@ -3399,7 +3456,7 @@ impl ParallelPlan {
                 }
             },
         };
-        match self.follow_ramp(&curves, a, top, stock, work, cancel)? {
+        match self.follow_ramp(&curves, a, way, top, stock, work, cancel)? {
             Ok(points) => {
                 self.entry_target = top;
                 self.ramp = points.into();
@@ -3517,10 +3574,17 @@ impl ParallelPlan {
     /// move that is not proven clear (the part bulges between samples, e.g.
     /// over a convex edge) is halved, the midpoint lifted onto the contact,
     /// down to a depth. The tip points, or where a move stays unclear.
+    ///
+    /// The ramp's start is reached from the entry `a` at the ramp's top,
+    /// along the pass itself (`way`, empty for a straight lead-in line): the
+    /// stock's height and the machining limits are known there, not on the
+    /// straight way across a bend.
+    #[allow(clippy::too_many_arguments)]
     fn follow_ramp(
         &self,
         curves: &[Curve],
         a: [f64; 2],
+        way: &[[f64; 2]],
         top: f64,
         stock: &Stock,
         work: &mut SurfaceWork,
@@ -3535,7 +3599,11 @@ impl ParallelPlan {
             [q[0], q[1]]
         });
         // (tip point, its planar ramp height).
-        let mut samples: Vec<(Vec3, f64)> = vec![([first[0], first[1], top], top)];
+        let mut samples: Vec<(Vec3, f64)> = way_to(way, first, 16. * self.op.tolerance_mm)
+            .into_iter()
+            .chain([first])
+            .map(|p| ([p[0], p[1], top], top))
+            .collect();
         for c in curves {
             let (p, q) = (c.start(), c.end());
             let run = (q[0] - p[0]).hypot(q[1] - p[1]);
@@ -4145,27 +4213,55 @@ fn passes_with_near_ends_are_joined_and_rows_in_pieces_are_cut_piece_by_piece() 
             }
         })
         .collect();
-    let (joined, links) =
-        link_passes(rows.clone(), 1., false, 0.25, |_| Ok(true), &cancel).unwrap();
+    let (joined, links) = link_passes(
+        rows.clone(),
+        1.,
+        LinkOrder::AsGiven,
+        0.25,
+        |_| Ok(true),
+        &cancel,
+    )
+    .unwrap();
     assert_eq!((joined.len(), links), (1, 3));
     assert_eq!(joined[0].len(), 8);
     assert_eq!(joined[0][1], [10., 0.]);
     assert_eq!(joined[0][2], [10., 0.5]);
     // Not when the ends are farther apart than asked, nor where the way
     // between them is closed.
-    let (apart, links) =
-        link_passes(rows.clone(), 0.4, false, 0.25, |_| Ok(true), &cancel).unwrap();
+    let (apart, links) = link_passes(
+        rows.clone(),
+        0.4,
+        LinkOrder::AsGiven,
+        0.25,
+        |_| Ok(true),
+        &cancel,
+    )
+    .unwrap();
     assert_eq!((apart.len(), links), (4, 0));
-    let (closed, links) =
-        link_passes(rows.clone(), 1., false, 0.25, |p| Ok(p[1] < 0.6), &cancel).unwrap();
+    let (closed, links) = link_passes(
+        rows.clone(),
+        1.,
+        LinkOrder::AsGiven,
+        0.25,
+        |p| Ok(p[1] < 0.6),
+        &cancel,
+    )
+    .unwrap();
     // (Closed from Y 0.6 up: only the first link is open.)
     assert_eq!((closed.len(), links), (3, 1));
     // One-way rows (each from X 0): the next start is a row away, no link.
     let one_way: Vec<Pass> = (0..4)
         .map(|k| vec![[0., 0.5 * k as f64], [10., 0.5 * k as f64]])
         .collect();
-    let (kept, links) =
-        link_passes(one_way.clone(), 1., false, 0.25, |_| Ok(true), &cancel).unwrap();
+    let (kept, links) = link_passes(
+        one_way.clone(),
+        1.,
+        LinkOrder::AsGiven,
+        0.25,
+        |_| Ok(true),
+        &cancel,
+    )
+    .unwrap();
     assert_eq!((kept, links), (one_way, 0));
     // Rows cut in two by a band from X 4 to 6 that no link may cross, as a
     // slope limit leaves them: in the order found, each row's two pieces
@@ -4186,10 +4282,19 @@ fn passes_with_near_ends_are_joined_and_rows_in_pieces_are_cut_piece_by_piece() 
         })
         .collect();
     let open = |p: [f64; 2]| Ok(!(4.0..=6.0).contains(&p[0]) || p[0] == 4. || p[0] == 6.);
-    let (in_order, links) = link_passes(pieces.clone(), 1., false, 0.25, open, &cancel).unwrap();
+    let (in_order, links) =
+        link_passes(pieces.clone(), 1., LinkOrder::AsGiven, 0.25, open, &cancel).unwrap();
     // Only at the row ends: 5 links, 7 passes, the band crossed 6 times.
     assert_eq!((in_order.len(), links), (7, 5));
-    let (by_piece, links) = link_passes(pieces.clone(), 1., true, 0.25, open, &cancel).unwrap();
+    let (by_piece, links) = link_passes(
+        pieces.clone(),
+        1.,
+        LinkOrder::NearestEitherWay,
+        0.25,
+        open,
+        &cancel,
+    )
+    .unwrap();
     assert_eq!((by_piece.len(), links), (2, 10));
     assert!(by_piece[0].iter().all(|p| p[0] <= 4.));
     assert!(by_piece[1].iter().all(|p| p[0] >= 6.));
@@ -4655,6 +4760,27 @@ mod chord_tests {
     /// Two passes, the second starting where the first ends, are linked into
     /// one; a third is on its own. The finer chords are joined the same way,
     /// the shared point once. A pass with a piece that has none has none.
+    /// Passes that hold a cutting sense are taken nearest start first, and
+    /// none is turned round.
+    #[test]
+    fn passes_with_a_sense_are_linked_by_their_starts() {
+        let passes = vec![
+            vec![[0., 0.], [5., 0.]],
+            vec![[9., 9.], [0., 9.]],
+            vec![[5., 1.], [0., 1.]],
+        ];
+        let near = |order| {
+            let never = crate::stock::NEVER;
+            link_passes(passes.clone(), 1.5, order, 0.25, |_| Ok(true), &never).unwrap()
+        };
+        let (joined, links) = near(LinkOrder::Nearest);
+        assert_eq!(links, 1);
+        assert_eq!(joined[0], [[0., 0.], [5., 0.], [5., 1.], [0., 1.]]);
+        assert_eq!(joined[1], passes[1]);
+        assert_eq!(near(LinkOrder::AsGiven).1, 0);
+        assert_eq!(near(LinkOrder::NearestEitherWay).0[1], [[0., 9.], [9., 9.]]);
+    }
+
     #[test]
     fn finer_chords_are_linked_as_their_passes_are() {
         let passes: Vec<Pass> = vec![
@@ -4671,8 +4797,15 @@ mod chord_tests {
             .iter()
             .map(|p| (p.len(), p[0], p[p.len() - 1]))
             .collect();
-        let (joined, links) =
-            link_passes(passes, 1., false, 0.25, |_| Ok(true), &crate::stock::NEVER).unwrap();
+        let (joined, links) = link_passes(
+            passes,
+            1.,
+            LinkOrder::AsGiven,
+            0.25,
+            |_| Ok(true),
+            &crate::stock::NEVER,
+        )
+        .unwrap();
         assert_eq!((joined.len(), joined[0].len(), links), (2, 4, 1));
         let whole = join_finer(&joined, &pieces, finer.clone());
         // (2, 0) of the second piece is the first's end again.

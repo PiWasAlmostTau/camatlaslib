@@ -2887,7 +2887,9 @@ benchmark's roof with `link_within_mm` at two stepovers, 41 retracts to 6,
 427 mm of rapid to 21, cycle time 335 s to 175 s, the same material removed
 and left; the shallow half of steep-and-shallow on a dome, 232 passes to 32
 and 8.1 m of rapid to 1.0 m. `Scallop` and `Geodesic` link their own passes
-and refuse the option.
+and refuse the option; what the limits then cut out of those is linked again
+the same way, at two stepovers, the nearest piece next (`Scallop` keeps its
+cutting sense).
 
 Pass direction: rows run along `axis`, stepping from the low to the high end
 of the other axis. By default they alternate (zigzag: the first row from the
@@ -3535,6 +3537,19 @@ over its start and its path climbs from there) it is taken from another end
 before anything is refused (`retaken_passes`: an open pass is then cut
 against the sense).
 
+With machining limits the passes are offsets of the part of the surface the
+limits leave (as `contain_by` holds them), not of the whole surface's
+boundary cut off at the limits: the faces are cut where the ball, resting on
+them, is half a stepover inside, and that line is the first pass. Where
+the limits leave the ball less room than that (a narrow window, or a leg of
+one) its own edge is the first pass there; room narrower than about a quarter
+of a stepover can be left uncut. The rings
+then lie one inside the other and are joined on the surface, where arcs that
+end at the containment each cost a retract and a new entry. `Geodesic` with
+`seed="boundary"` does the same. Short passes that fill what the rings leave
+between them are cut out and back from the ring beside them, up to 40
+stepovers long, rather than entered on their own.
+
 Set `intrinsic_spacing=True` for the earlier measure along the surface the
 ball's centre moves on (the exact distance on the triangulated ball-centre
 samples; in Rust, `FinishPattern::ScallopIntrinsic`), with the grid's contour
@@ -3801,8 +3816,8 @@ with the declared overlap.
 top_z_mm=, bottom_z_mm=, stepdown_mm=, stepover_mm=, threshold_deg=45,
 overlap_deg=None, shallow="parallel")` returns the two operations of the usual
 steep-and-shallow strategy: waterline where the surface is steeper than
-`threshold_deg` and parallel (or spiral, with `center_mm`) where it is
-shallower.
+`threshold_deg` and parallel (or scallop, or spiral with `center_mm`) where it
+is shallower.
 
 The two meet on the curve where the ball's contact slope is `threshold_deg`
 (#47). Each operation's passes end on that curve wherever its own pattern
@@ -3829,14 +3844,21 @@ pass where the slope jumps (a crease, the foot of a wall, the part's edge)
 or where the ball only rolls over a sharp convex edge: the passes of both
 operations end at those themselves.
 
+`shallow="scallop"` cuts the shallow part in rings `stepover_mm` apart along
+the part, from its edge inward: an even finish whatever way the surface
+falls, where parallel rows widen on what slopes along their cross direction.
+Its first ring is the edge itself, so there is no extra pass along the
+boundary, with or without an overlap.
+
 A number for `overlap_deg` gives the earlier behaviour: waterline above
 `threshold_deg − overlap_deg`, the shallow passes below `threshold_deg +
 overlap_deg`, the band between cut by both, and no pass along the boundary.
 
-With a ball-end tool assembly and parallel passes, opt into shared spacing
+With a ball-end tool assembly and parallel or scallop passes, opt into shared spacing
 with `transition_scallop_mm=`. This caps the authored waterline stepdown and
 parallel stepover using the same ball sagitta. Waterline still adds its usual
-slope sublevels and parallel uses slope-aware spacing. The value must be
+slope sublevels and parallel uses slope-aware spacing (scallop measures it
+along the part as it is). The value must be
 positive and less than the radius. It is a spacing input. Actual cusp height
 also depends on the surface curvature, the handoff between the two sets of
 passes and the material left by the posted program. The authored overlap,

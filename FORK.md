@@ -38,7 +38,7 @@ the seventh on `fix/ring-windows`, the eighth on `fix/bull-nose`,
 the ninth on `fix/ramps-in-air`,
 the tenth on `fix/swarf-certificate`,
 the eleventh on `fix/trace-breakthrough`,
-the rest on `fix/finishing-gaps`:
+the next six on `fix/finishing-gaps`, the rest on `fix/scallop-links`:
 
 | What was wrong | What changed |
 |---|---|
@@ -59,6 +59,11 @@ the rest on `fix/finishing-gaps`:
 | `Waterline` in a slot the ball nearly fills comes out in bits, with the wall between them left and a ramp into each; on any wall its passes stop up to a quarter radius short of the containment | its contours are cut at the containment and the avoid areas exactly, not at samples a quarter radius apart |
 | `Waterline` refused with "stream motion has invalid attribution" | the two halves of a ramp out and back meet at the same height to the last bit |
 | one pass whose ramp has no room refuses the whole operation | a raster's row is tried from its other end; `leave_unentered`, off by default, leaves out a pass no entry reaches and reports it |
+| `Scallop` in a containment lifts at the end of nearly every pass: they are offsets of the whole surface's edge, cut off at the containment | they are offsets of what the limits leave, one ring inside the other, joined on the surface; pieces the limits still cut are linked again |
+| `Scallop` and `Geodesic` lift to a short pass between two rings and enter it on its own | it is cut out and back from the ring beside it |
+| `Scallop` crashes on a ring drawn together to a point, and refuses rings about the origin ("query coordinates must be finite") | such a ring is left out; a length of rounding is 0 |
+| a ramp into a bent pass is reached straight across the bend, through an avoid area or standing stock | along the pass |
+| `steep_and_shallow` offers rows or a spiral for the shallow part | also `shallow="scallop"` |
 
 ## Known and not fixed yet
 
@@ -81,3 +86,6 @@ Worst first, as Atlas meets them:
    not show the path". The original does it too.
 10. `Pencil` joins or loses two creases closer together than its samples, unless `sample_mm` is finer. So does the
     original.
+11. `Flat` refuses a floor whose surrounding walls come as finely faceted strips ("constructed region failed topology
+    validation"): slivers 0.00007 mm long left by its own offsets.
+12. `Flat` takes no bull nose, where `Pocket`, `Contour` and `Facing` do.

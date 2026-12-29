@@ -337,7 +337,7 @@ def steep_and_shallow(
 ):
     """Steep-and-shallow finishing as in commercial CAM: waterline contours
     where the surface is steeper than ``threshold_deg``, and parallel (or
-    spiral, with ``center_mm``) passes where it is shallower, overlapping by
+    scallop, or spiral with ``center_mm``) passes where it is shallower, overlapping by
     ``overlap_deg``. Returns the two operations (steep first) to add to a
     setup; both use ``common`` settings (feeds, allowances, heights, tool
     numbers). A transition scallop sets a shared ball-end spacing limit for
@@ -348,7 +348,12 @@ def steep_and_shallow(
     one cuts one pass along it (``slope_boundary_pass``), so no band is cut
     twice and nothing is left between the ends of the two operations'
     passes. A number keeps a band that many degrees either side of the
-    threshold that both operations cut, and no pass along the boundary."""
+    threshold that both operations cut, and no pass along the boundary.
+
+    ``shallow="scallop"`` cuts the shallow part in rings ``stepover_mm``
+    apart along the part itself, inward from its edge and from one to the
+    next without lifting: an even finish whatever way the surface falls. Its
+    first ring runs along the boundary, with or without an overlap."""
     boundary_pass = overlap_deg is None
     if boundary_pass:
         overlap_deg = 0
@@ -359,18 +364,20 @@ def steep_and_shallow(
         )
     if transition_scallop_mm is not None:
         cutter = getattr(tool, "cutter", None)
-        if shallow != "parallel" or dict(getattr(cutter, "shape", ())).get("kind") != "ball":
-            raise ValueError("transition scallop needs a ball-end tool assembly and parallel shallow passes")
+        if shallow == "spiral" or dict(getattr(cutter, "shape", ())).get("kind") != "ball":
+            raise ValueError("transition scallop needs a ball-end tool assembly and parallel or scallop shallow passes")
         radius = cutter.diameter_mm / 2
         if not math.isfinite(transition_scallop_mm) or not 0 < transition_scallop_mm < radius:
             raise ValueError("transition_scallop_mm must be positive and below the ball radius")
         # Ball sagitta on a plane. The native waterline planner adds slope
         # sublevels where this Z gap is too wide, and parallel projects the
-        # spacing onto its cross-feed direction using the contact slopes.
+        # spacing onto its cross-feed direction using the contact slopes
+        # (scallop measures it along the part as it is).
         spacing = 2 * math.sqrt(transition_scallop_mm * (2 * radius - transition_scallop_mm))
         stepdown_mm = min(stepdown_mm, spacing)
         stepover_mm = min(stepover_mm, spacing)
-        common["slope_aware_stepover"] = True
+        if shallow == "parallel":
+            common["slope_aware_stepover"] = True
     waterline_keys = set(Waterline.__dataclass_fields__)
     steep = Waterline(
         f"{id}-steep",
@@ -385,20 +392,22 @@ def steep_and_shallow(
         **{k: v for k, v in common.items() if k in waterline_keys},
     )
     if shallow == "parallel":
-        cls, extra = Parallel, {}
+        cls, extra = Parallel, dict(slope_boundary_pass=boundary_pass)
+        args = (f"{id}-shallow", tool, surface, floor_z_mm, stepover_mm, clearance_z_mm)
+    elif shallow == "scallop":
+        cls, extra = Scallop, {}
         args = (f"{id}-shallow", tool, surface, floor_z_mm, stepover_mm, clearance_z_mm)
     elif shallow == "spiral":
         if center_mm is None:
             raise ValueError("a spiral shallow pass needs center_mm")
-        cls, extra = Spiral, {}
+        cls, extra = Spiral, dict(slope_boundary_pass=boundary_pass)
         args = (f"{id}-shallow", tool, surface, floor_z_mm, stepover_mm, clearance_z_mm, center_mm)
     else:
-        raise ValueError("shallow must be 'parallel' or 'spiral'")
+        raise ValueError("shallow must be 'parallel', 'scallop' or 'spiral'")
     keys = set(cls.__dataclass_fields__)
     flat = cls(
         *args,
         slope_to_deg=threshold_deg + overlap_deg,
-        slope_boundary_pass=boundary_pass,
         **{k: v for k, v in common.items() if k in keys},
         **extra,
     )

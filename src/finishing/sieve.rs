@@ -43,25 +43,25 @@ struct Judged {
     reasons: Vec<Option<u8>>,
     refusal: Option<String>,
 }
-impl Sieve<'_> {
-    /// The limits' margin at a sample: avoid areas for the whole cutter; the
-    /// containment for the cutter, the tool centre or the contact point
-    /// (`contain_by`).
-    fn margin(
-        &self,
-        l: &crate::limits::PreparedLimits,
-        p: [f64; 2],
-        contact: [f64; 2],
-        tip: f64,
-    ) -> Result<f64, String> {
-        match self.contain_by {
-            ContainBy::Cutter => l.margin(p, tip, true),
-            ContainBy::Center => Ok(l.avoid_margin(p, tip)?.min(l.contain_point_margin(p)?)),
-            ContainBy::Contact => Ok(l
-                .avoid_margin(p, tip)?
-                .min(l.contain_point_margin(contact)?)),
-        }
+/// The limits' margin at a sample: avoid areas for the whole cutter; the
+/// containment for the cutter, the tool centre or the contact point
+/// (`contain_by`).
+pub(super) fn margin(
+    l: &crate::limits::PreparedLimits,
+    by: ContainBy,
+    p: [f64; 2],
+    contact: [f64; 2],
+    tip: f64,
+) -> Result<f64, String> {
+    match by {
+        ContainBy::Cutter => l.margin(p, tip, true),
+        ContainBy::Center => Ok(l.avoid_margin(p, tip)?.min(l.contain_point_margin(p)?)),
+        ContainBy::Contact => Ok(l
+            .avoid_margin(p, tip)?
+            .min(l.contain_point_margin(contact)?)),
     }
+}
+impl Sieve<'_> {
     /// Why the sample at `p` is left out, or None. `slope`: false for the
     /// passes along the slope limit itself. `near`: the facet the ball last
     /// rested on (`PreparedSurface::contact_near`).
@@ -85,7 +85,7 @@ impl Sieve<'_> {
                 return Ok(Some(REST));
             }
             return self.limits.map_or(Ok(None), |l| {
-                self.margin(l, p, p, tip - self.spacing)
+                margin(l, self.contain_by, p, p, tip - self.spacing)
                     .map(|m| (m < self.spacing / 2.).then_some(LIMITS))
             });
         }
@@ -108,7 +108,7 @@ impl Sieve<'_> {
         // between samples.
         if let Some(l) = self.limits {
             let tip = here.center_z - self.radius - self.spacing;
-            if self.margin(l, p, here.contact_xy(p), tip)? < self.spacing / 2. {
+            if margin(l, self.contain_by, p, here.contact_xy(p), tip)? < self.spacing / 2. {
                 return Ok(Some(LIMITS));
             }
         }
