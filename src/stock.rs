@@ -1028,6 +1028,9 @@ pub struct Stock {
     /// found nothing over the cutter, whatever the cells began from, and
     /// proves what it emptied.
     holds_all: bool,
+    /// Per cell of a tilted view of a solid stock: about how high its surface
+    /// is (`dexel::view`). It steers planners only (`stands_over`).
+    about: Option<Arc<Vec<f64>>>,
     /// Where the last committed motion left its tool (that pose is empty).
     departure: Option<(String, Vec3)>,
     /// During oriented-spindle shifts: the tool and the bottom pose of the
@@ -1127,6 +1130,7 @@ impl Stock {
             axial_columns: Default::default(),
             heightfield_unproven: false,
             holds_all: false,
+            about: None,
             departure: None,
             bore: None,
             indexable_ramp: None,
@@ -2033,6 +2037,7 @@ impl Stock {
             // A snapshot does not carry its history: no height-field proof.
             heightfield_unproven: true,
             holds_all: false,
+            about: None,
             departure: None,
             bore: None,
             indexable_ramp: None,
@@ -2049,6 +2054,28 @@ impl Stock {
             holds_all: true,
             ..Self::from_snapshot(snapshot)?
         })
+    }
+    /// This view with an estimate of the surface in each cell, or the lower
+    /// of two where it has one: material is only ever lost.
+    pub(crate) fn seen_about(mut self, about: Option<Arc<Vec<f64>>>) -> Self {
+        self.about = match (self.about.take(), about) {
+            (Some(a), Some(b)) => Some(Arc::new(
+                a.iter().zip(b.iter()).map(|(a, b)| a.min(*b)).collect(),
+            )),
+            (a, b) => a.or(b),
+        };
+        self
+    }
+    pub(crate) fn about(&self) -> Option<Arc<Vec<f64>>> {
+        self.about.clone()
+    }
+    /// Whether a planner has material over `z` to cut in cell `index`. The
+    /// cell's bound says so but in a tilted view, where a flat face that lies
+    /// at `z` or under it can be bounded over it, by up to what a stock cell
+    /// rises (`dexel::view`): there the estimate must say so too. This never
+    /// proves a move, which the bounds alone do.
+    pub(crate) fn stands_over(&self, index: usize, z: f64) -> bool {
+        self.cells[index].upper_mm > z && self.about.as_ref().is_none_or(|a| a[index] > z)
     }
     /// This view with cells known better (each bound of `cells` is as true of
     /// the same material): the passes it holds stay.

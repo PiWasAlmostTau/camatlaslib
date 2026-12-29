@@ -239,7 +239,101 @@ impl DexelStock {
             }
         }
         cancelled(cancel)?;
-        Stock::from_initial_cells(spec.clone(), cells)
+        let about = match along {
+            Some(_) => None,
+            None => Some(std::sync::Arc::new(
+                self.surface_about(spec, frame, cancel)?,
+            )),
+        };
+        Ok(Stock::from_initial_cells(spec.clone(), cells)?.seen_about(about))
+    }
+
+    /// About how high the surface is in each cell of a tilted view, for a
+    /// planner to steer by (`Stock::stands_over`).
+    ///
+    /// The view's bounds are high on a face that is oblique to the stock's
+    /// axes, by up to what a box rises across one cell: a finished slope seen
+    /// square on seems to stand up to a cell's height over itself, and a rest
+    /// roughing cut it all again. The grid whose rays face the setup best
+    /// holds all the material too. On a face a ray's possible and certain
+    /// ends are the highest and the lowest the face is in the ray's cell, so
+    /// halfway is the face at the ray. Where they are further apart than
+    /// that takes on a face square to the setup, or nothing is certain (the
+    /// edge of a rib, or one thinner than a cell), the possible end counts.
+    ///
+    /// A cell takes the highest of its own and its eight neighbours' rays: on
+    /// a face square to the setup these rays are at most sqrt(3) cells apart,
+    /// so none of it is without one. A place with none keeps the bound.
+    fn surface_about(
+        &self,
+        spec: &StockSpec,
+        frame: &WorkFrame,
+        cancel: &impl CancelSignal,
+    ) -> Result<Vec<f64>, String> {
+        /// Over what a flat face square to the setup rises across a ray's cell.
+        const SPARE: f64 = 1.1;
+        let (nx, ny, step) = spec.grid()?;
+        let a = (0..3)
+            .max_by(|&i, &j| frame.z[i].abs().total_cmp(&frame.z[j].abs()))
+            .unwrap_or(2);
+        let [u, v] = DexelGrid::cross(a);
+        let up = frame.z[a] > 0.;
+        // The two ends of a ray lie further apart than that where its cell
+        // holds the edge of something: a rib that covers part of it, say.
+        let rise = SPARE
+            * (self.grid.step_mm[u] * frame.z[u].abs() + self.grid.step_mm[v] * frame.z[v].abs())
+            / frame.z[a].abs();
+        let mut own = vec![f64::NEG_INFINITY; nx * ny];
+        for iv in 0..self.grid.cells[v] {
+            cancelled(cancel)?;
+            for iu in 0..self.grid.cells[u] {
+                let ray = &self.rays[a][iv * self.grid.cells[u] + iu];
+                for &[lo, hi] in ray.possible.as_slice() {
+                    let certain = ray
+                        .certain
+                        .as_slice()
+                        .iter()
+                        .filter(|c| c[0] < hi && c[1] > lo);
+                    let (end, sure) = if up {
+                        (hi, certain.map(|c| c[1]).reduce(f64::max))
+                    } else {
+                        (lo, certain.map(|c| c[0]).reduce(f64::min))
+                    };
+                    let mut p = [0.; 3];
+                    p[u] = (self.cell_bound(u, iu) + self.cell_bound(u, iu + 1)) / 2.;
+                    p[v] = (self.cell_bound(v, iv) + self.cell_bound(v, iv + 1)) / 2.;
+                    p[a] = match sure {
+                        Some(sure) if (end - sure).abs() <= rise => (end + sure) / 2.,
+                        _ => end,
+                    };
+                    let from = [0, 1, 2].map(|k| p[k] - frame.origin_mm[k]);
+                    let [x, y, z] = [frame.x, frame.y, frame.z]
+                        .map(|w| (0..3).map(|k| w[k] * from[k]).sum::<f64>());
+                    let (i, j) = (
+                        ((x - spec.min_mm[0]) / step[0]).floor(),
+                        ((y - spec.min_mm[1]) / step[1]).floor(),
+                    );
+                    if i >= 0. && j >= 0. && i < nx as f64 && j < ny as f64 {
+                        let cell = &mut own[j as usize * nx + i as usize];
+                        *cell = cell.max(z);
+                    }
+                }
+            }
+        }
+        Ok((0..nx * ny)
+            .map(|k| {
+                let (i, j) = (k % nx, k / nx);
+                let highest = (j.saturating_sub(1)..(j + 2).min(ny))
+                    .flat_map(|b| (i.saturating_sub(1)..(i + 2).min(nx)).map(move |a| b * nx + a))
+                    .map(|n| own[n])
+                    .fold(f64::NEG_INFINITY, f64::max);
+                if highest == f64::NEG_INFINITY {
+                    f64::INFINITY
+                } else {
+                    highest
+                }
+            })
+            .collect())
     }
 }
 

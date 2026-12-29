@@ -3640,7 +3640,7 @@ impl EngagementFrontPlan {
                 .collect();
             for i in columns.0..=columns.1 {
                 let cell = cells[j * nx + i];
-                if cell.upper_mm <= top {
+                if !stock.stands_over(j * nx + i, top) {
                     continue;
                 }
                 if cancel.is_cancelled() {
@@ -3739,7 +3739,7 @@ impl EngagementFrontPlan {
         };
         let stands = span(1).any(|j| {
             span(0).any(|i| {
-                stock.cells()[j * size[0] + i].upper_mm > top && {
+                stock.stands_over(j * size[0] + i, top) && {
                     // No farther than half the cell's diagonal from its middle.
                     let middle = [i, j].map(|at| at as f64 + 0.5);
                     let middle = [0, 1].map(|k| low[k] + middle[k] * step[k]);
@@ -4373,7 +4373,8 @@ impl EngagementFrontPlan {
             }
             _ => vec![],
         };
-        // Stock: whole-cell upper bounds, so no material is ever missed.
+        // Stock: whole-cell upper bounds, so no material is missed (but for
+        // what a tilted view only seems to have, `Stock::stands_over`).
         let [snx, sny] = stock.dimensions();
         let step = stock.cell_widths_mm();
         let cells = stock.cells();
@@ -4391,7 +4392,7 @@ impl EngagementFrontPlan {
                 continue;
             }
             let cell = cells[j as usize * snx + i as usize];
-            *above = cell.upper_mm > top;
+            *above = stock.stands_over(j as usize * snx + i as usize, top);
             if *above && cell.lower_mm <= top && inside[k] {
                 partly_cut.push(k);
             }

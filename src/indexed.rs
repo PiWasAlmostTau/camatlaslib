@@ -726,6 +726,7 @@ impl IndexedSetup {
             generation,
             cells: seen.cells().to_vec(),
         };
+        let about = seen.about();
         let mut view = if self.sees_all(stock) {
             let mut view = Stock::holding(snapshot)?;
             // Nor does it claim what is not told: earlier setups' passes that
@@ -736,7 +737,8 @@ impl IndexedSetup {
             view
         } else {
             Stock::from_snapshot(snapshot)?
-        };
+        }
+        .seen_about(about);
         if contact {
             view.enable_contact_queries(cancel)?;
         }
@@ -779,7 +781,7 @@ impl IndexedSetup {
                 }
             })
             .collect();
-        let mut view = held.known_better(cells)?;
+        let mut view = held.known_better(cells)?.seen_about(seen.about());
         if held.contact_index().is_some() {
             view.enable_contact_queries(cancel)?;
         }

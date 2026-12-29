@@ -1141,6 +1141,16 @@ sweep covers the whole cell). Findings come from the shared
 stock; the view only steers planning, as the tri-dexel run's view does
 today (`src/dexel.rs:396-399`).
 
+Up to a cell's rise is much on a face finished already: a rest roughing
+square on to a slope took all of it for stock and cut it again. So a view
+that is square to no stock axis also carries an estimate of the surface in
+each cell (`DexelStock::surface_about`): halfway between the possible and
+the certain end of the rays that face the setup best, or the possible end
+where nothing near it is certain. Engagement-front clearing cuts a cell only
+where both the bound and the estimate stand over its level
+(`Stock::stands_over`). No proof reads the estimate: entries, links and
+rapids go by the bound.
+
 This lifts R8 and R9 of 1.2: indexable cutters and air moves take their
 admission from the setup's view in the setup's own frame, where the tool
 is along +Z.
