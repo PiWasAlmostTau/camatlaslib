@@ -40,7 +40,7 @@ the tenth on `fix/swarf-certificate`,
 the eleventh on `fix/trace-breakthrough`,
 the next six on `fix/finishing-gaps`, the next five on `fix/scallop-links`, the next three on
 `fix/waterline-links`, the next five on `fix/scallop-walls`,
-the next on `fix/thin-faces`, the next on `fix/waterline-speed`, the next on `fix/one-wall-at-a-time`, the next on `fix/fillet-ridges` and `fix/fillet-planning`, the next on `fix/ring-ramps`, the next on `fix/tilted-rest`, the rest on `fix/ring-gaps`:
+the next on `fix/thin-faces`, the next on `fix/waterline-speed`, the next on `fix/one-wall-at-a-time`, the next on `fix/fillet-ridges` and `fix/fillet-planning`, the next on `fix/ring-ramps`, the next on `fix/tilted-rest`, the next on `fix/ring-gaps`, the last on `fix/quiet-proofs`:
 
 | What was wrong | What changed |
 |---|---|
@@ -83,6 +83,7 @@ the next on `fix/thin-faces`, the next on `fix/waterline-speed`, the next on `fi
 | Rest roughing in a tilted setup cuts a slope again that is finished: a face oblique to the solid stock's grid is bounded up to a cell's height over itself, and all of it counts as stock | an estimate of the surface goes with the bounds, and decides what is worth a cut; the bounds alone still prove each move |
 | `Scallop` rings along the edge of the allowed area come apart into scraps with a lift each, though they are inside it: a sample was kept only with half a sample's step to spare | where there is less, the way itself is checked; the short pieces of a pass that wavers across a zigzag edge are still left out |
 | `Scallop` cuts closing passes under a millimetre on their own, hundredths beside a ring, where the nearest way to them crosses a corner | other places on the rings are tried, and one that near is joined directly |
+| `MultiaxisFinish` plans slowly beside walls: each move it is about to halve was first searched for how deep it cuts, and the answer dropped | that is asked only of a move that is not halved again; the path is the same |
 
 ## Known and not fixed yet
 

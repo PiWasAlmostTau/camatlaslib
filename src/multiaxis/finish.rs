@@ -338,6 +338,9 @@ impl Sample {
     }
 }
 
+/// How often a move that is not proven is halved.
+const HALVINGS: usize = 8;
+
 /// A stretch of pass that is not cut, with why.
 struct Left {
     point: Vec3,
@@ -997,11 +1000,14 @@ impl Planner {
         depth: usize,
         cancel: &impl CancelSignal,
     ) -> Result<Result<Vec<Sample>, Blocked>, String> {
-        let Err(why) = self.placer.between(a.stand(), b.stand(), cancel)? else {
+        // Why a move is not proven takes many times as long to find as that it
+        // is not, and is only told of one that is not halved again.
+        if depth >= HALVINGS {
+            let found = self.placer.between(a.stand(), b.stand(), cancel)?;
+            return Ok(found.map(|()| vec![b]));
+        }
+        if self.placer.between_clear(a.stand(), b.stand(), cancel)? {
             return Ok(Ok(vec![b]));
-        };
-        if depth >= 8 {
-            return Ok(Err(why));
         }
         let middle = match self.between(&a, &b, 0.5, cancel)? {
             Ok(m) => m,
