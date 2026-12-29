@@ -603,6 +603,15 @@ none (its columns reach its box's faces).
   with a finer joining distance and then from chords, and measured the same
   (`PreparedRegion::offset_again`; the construction's `diagnostics` say so). Only where
   neither passes is it refused.
+- **Paths beside an open run** (`Trace` with a `side_offset`) are measured and made again
+  the same way (`src/planar/chain.rs`, `src/planar/offset/check/run.rs`): all of the path
+  is at the offset on the asked side, and wherever the run can be followed at that
+  distance the path does.
+- **Unions, differences and intersections that keep their arcs** come from the same
+  library and are measured too (`src/planar/offset/check/combined.rs`): the outline of
+  the result lies on the operands' within the tolerance, and every point more than two
+  tolerances from both is in the result exactly where it should be. One that is not is
+  made again (`PreparedRegion::boolean_again`).
 - **Not proven:** posts have not been run on real machines (issue #20); camlib
   cannot know the real work offsets, tool lengths or clamps. A probing cycle
   (`src/probe.rs`) records what it stores on the controller (a work offset, a
@@ -724,7 +733,7 @@ none (its columns reach its box's faces).
 | Wear compensation | Controller cutter compensation (G41/G42) carrying only the wear; camlib still plans the exact tool-centre path |
 | Turret pose | A lathe's start position; the first tool's controlled point starts there, and with the tip kept (the default lathe tool change) every tool's |
 | Feed out (lathe finishing) | How `TurnFinish` leaves the work: a feed along X from the end of its path, one clearance, or, where stock still stands beside the nose there (the wall roughing leaves at `z_to_mm` or the chuck clearance under a bar well over the finished diameter), on to the safe radius above the whole stock; the rapid comes after. `Planner::beside_stock` decides it by asking the move kernel's own rapid test of that pose, so the exit changes exactly where a rapid would have been refused |
-| Lathe tool change | Where a lathe's tool change leaves the new tool's controlled point (`turning::ops::TurnToolChange`, `Setup(tool_change=TurnToolChange...)`): the tip kept at the start position, the carriage kept (the point moves by the difference of the two tools' declared `carriage_to_tip_mm`), the carriage kept within a stated bound (`CarriageKeptWithin`: no offsets; the new tool is checked over the whole box `old point ± bound` and its rapid to the start position, `regroup_region`, by the planner and again by the replay of the posted program, whose decoder requires that rapid after the `T` word), or the carriage at a stated machine position (that position plus the tool's offset). `TurnToolChange::tip_after` is the one expression the planner, the stream receiver and the replay use; the posted program's decoder places it from the machine's own declaration (`tool_change_position_mode`) |
+| Lathe tool change | Where a lathe's tool change leaves the new tool's controlled point (`turning::ops::TurnToolChange`, `Setup(tool_change=TurnToolChange...)`): the tip kept at the start position, the carriage kept (the point moves by the difference of the two tools' declared `carriage_to_tip_mm`), the carriage kept within a stated bound (`CarriageKeptWithin`: no offsets; the new tool is checked over the whole box `old point ± bound` and its rapid to the start position, `regroup_region`, by the planner and again by the replay of the posted program, whose decoder requires that rapid after the `T` word), the carriage at a stated machine position (that position plus the tool's offset), or at one known within a stated bound (`MachinePositionWithin`: no offsets; both the old tool on its way to the box about `tip_at_mm` and the new one from it to the start position are checked as one region each, `Planner::carried_off` and `regroup`, on every run's first tool too). `TurnToolChange::tip_after` is the one expression the planner, the stream receiver and the replay use; the posted program's decoder places it from the machine's own declaration (`tool_change_position_mode`) |
 | Tool change in place | A mill's tool change that moves no axis (`tool_change_position_mode="preserve_spindle"`, `ToolChangeInPlace`): the spindle gauge line stays, so the tip moves along Z by the old gauge length minus the new one. A stated `retract_gauge_z_mm` is a planned rapid of the old tool before the change, not part of the change |
 | End position | Where a milling setup states its program ends (`EndPosition`): a Z rapid to a spindle gauge height, then an XY rapid, planned after the last operation. A lathe run ends at its turret pose |
 | Export gate | Refusing to write a program while unaccepted check results remain |
