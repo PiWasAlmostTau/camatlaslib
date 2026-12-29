@@ -88,7 +88,7 @@ pub(super) fn allowed(
 ) -> Result<Vec<[Vec3; 3]>, String> {
     let half = stepover / 2.;
     let roomy = |centre: Vec3, contact: Vec3| Ok(margin(centre, contact)? - half);
-    let mut core = within(triangles, weld, r, stepover, &roomy, cancel)?;
+    let core = within(triangles, weld, r, stepover, &roomy, cancel)?;
     // The points of its faces by cells, to say how far one is from it.
     let cell = |p: Vec3| p.map(|x| (x / half).floor() as i64);
     let mut near: HashMap<[i64; 3], Vec<Vec3>> = HashMap::new();
@@ -128,6 +128,9 @@ pub(super) fn allowed(
             .min(from_core(contact) - 1.5 * half))
     };
     let rest = within(triangles, weld, r, stepover / 4., &narrow, cancel)?;
+    // One face of no width would have the drive surface refused.
+    let mut core = mended(&core, weld);
+    let rest = mended(&rest, weld);
     // Long narrow faces halved this often leave tips of no width: left out,
     // which parts these small areas at most, not the one above.
     core.extend(rest.into_iter().filter(|t| {
@@ -136,6 +139,76 @@ pub(super) fn allowed(
         n[2] > 0. && norm(n) > weld * longest.fold(0., f64::max)
     }));
     Ok(core)
+}
+
+/// The upward-facing triangles without the ones of no width (`weld` or less,
+/// as `Drive::build` counts them) that cutting leaves where a line passes
+/// just beside a vertex, or cuts a face that was already narrow. The ends of
+/// a short edge become one point; a point on the side opposite it is given to
+/// the face beyond, which is parted there. So the surface stays closed. What
+/// is still too thin after a few rounds stays, for the caller to meet.
+fn mended(triangles: &[[Vec3; 3]], weld: f64) -> Vec<[Vec3; 3]> {
+    let up = |t: &[Vec3; 3]| cross(sub(t[1], t[0]), sub(t[2], t[0]))[2] > 0.;
+    let mut out: Vec<[Vec3; 3]> = triangles.iter().filter(|t| !up(t)).copied().collect();
+    let mut welder = Welder::new(weld);
+    let mut faces: Vec<[u32; 3]> = triangles
+        .iter()
+        .filter(|t| up(t))
+        .map(|t| t.map(|p| welder.id(p)))
+        .collect();
+    let v = welder.points;
+    let side = |a: u32, b: u32| norm(sub(v[a as usize], v[b as usize]));
+    for _ in 0..8 {
+        faces.retain(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2]);
+        // The point a vertex is taken to, and the point on a face's side
+        // (named the way that face runs along it).
+        let mut taken: HashMap<u32, u32> = HashMap::new();
+        let mut on_side: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut touched = std::collections::HashSet::new();
+        let mut kept = Vec::with_capacity(faces.len());
+        for &t in &faces {
+            let [a, b, c] = t.map(|i| v[i as usize]);
+            let sides = [0, 1, 2].map(|k| side(t[k], t[(k + 1) % 3]));
+            let by = |i: &usize, j: &usize| sides[*i].total_cmp(&sides[*j]);
+            let (short, long) = (
+                (0..3).min_by(by).unwrap_or(0),
+                (0..3).max_by(by).unwrap_or(0),
+            );
+            let thin = norm(cross(sub(b, a), sub(c, a))) <= weld * sides[long];
+            // One change at a point in a round: the next sees what it did.
+            if !thin || t.iter().any(|i| touched.contains(i)) {
+                kept.push(t);
+                continue;
+            }
+            touched.extend(t);
+            if sides[short] <= 8. * weld {
+                let (i, j) = ordered(t[short], t[(short + 1) % 3]);
+                taken.insert(j, i);
+                kept.push(t);
+            } else {
+                on_side.insert((t[(long + 1) % 3], t[long]), t[(long + 2) % 3]);
+            }
+        }
+        if touched.is_empty() {
+            break;
+        }
+        faces.clear();
+        while let Some(t) = kept.pop() {
+            let parted = (0..3).find_map(|k| {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                on_side.get(&(a, b)).map(|&p| (a, b, t[(k + 2) % 3], p))
+            });
+            match parted {
+                // Each part may have another such side.
+                Some((a, b, c, p)) => kept.extend([[a, p, c], [p, b, c]]),
+                None => faces.push(t.map(|i| *taken.get(&i).unwrap_or(&i))),
+            }
+        }
+        // As the faces came, last first.
+        faces.reverse();
+    }
+    out.extend(faces.iter().map(|t| t.map(|i| v[i as usize])));
+    out
 }
 
 /// The upward-facing triangles of `triangles` where `margin` of the ball's
@@ -584,5 +657,81 @@ mod tests {
         }
         assert!((plan - 100. * std::f64::consts::PI).abs() < 6., "{plan}");
         assert!(longest_edge < 1.6, "{longest_edge}");
+    }
+
+    /// A 4 x 2 sheet, a little domed, of 1 mm squares: `extra` parts the
+    /// faces beside one side by hand.
+    fn sheet(extra: &[[Vec3; 3]], without: &[usize]) -> Vec<[Vec3; 3]> {
+        let p = |i: i32, j: i32| {
+            let (x, y) = (f64::from(i), f64::from(j));
+            [x, y, 0.1 * (x * (4. - x) + y * (2. - y))]
+        };
+        let mut out = vec![];
+        for i in 0..4 {
+            for j in 0..2 {
+                out.push([p(i, j), p(i + 1, j), p(i + 1, j + 1)]);
+                out.push([p(i, j), p(i + 1, j + 1), p(i, j + 1)]);
+            }
+        }
+        let mut k = 0;
+        out.retain(|_| {
+            k += 1;
+            !without.contains(&(k - 1))
+        });
+        out.extend(extra);
+        out
+    }
+    fn built(triangles: Vec<[Vec3; 3]>) -> Result<Drive, String> {
+        let mesh = SurfaceMesh {
+            version: 1,
+            units: "mm".into(),
+            surface_error_mm: 0.02,
+            source: serde_json::Value::Null,
+            triangles: triangles.into(),
+        };
+        Drive::build(&mesh, &crate::stock::NEVER)
+    }
+    /// Sides with a face on one side only: 12 round the sheet.
+    fn open_sides(drive: &Drive) -> usize {
+        drive.topo.faces.iter().filter(|f| f[1] == NONE).count()
+    }
+
+    /// Two faces of no width among thousands had the whole surface refused,
+    /// and the passes fell back to ones that end at the limits, each with a
+    /// way out and a new way in.
+    #[test]
+    fn faces_of_no_width_are_mended_and_the_surface_stays_closed() {
+        let weld = 2e-5;
+        assert_eq!(open_sides(&built(sheet(&[], &[])).unwrap()), 12);
+        // Face 6 is (1,1)-(2,1)-(2,2), face 5 (1,0)-(2,1)-(1,1).
+        let whole = sheet(&[], &[]);
+        let ([a, b, c], [d, ..]) = (whole[6], whole[5]);
+        assert_eq!((whole[5][1], whole[5][2]), (b, a));
+        // A point just inside face 6 beside its side a-b: between them a face
+        // of no width.
+        let near = |t: f64, off: f64| axpy(lerp(a, b, t), off, sub(c, lerp(a, b, t)));
+        let q = near(0.4, 1e-5);
+        let flat = sheet(&[[a, b, q], [b, c, q], [c, a, q]], &[6]);
+        // The same point near an end of the side: a needle.
+        let n = near(3e-5, 1e-5);
+        let needle = sheet(&[[a, b, n], [b, c, n], [c, a, n]], &[6]);
+        // Both faces beside the side parted so.
+        let u = axpy(lerp(a, b, 0.7), 1e-5, sub(d, lerp(a, b, 0.7)));
+        let both = sheet(
+            &[
+                [a, b, q],
+                [b, c, q],
+                [c, a, q],
+                [b, a, u],
+                [a, d, u],
+                [d, b, u],
+            ],
+            &[5, 6],
+        );
+        for (name, cut) in [("flat", flat), ("needle", needle), ("both", both)] {
+            assert!(built(cut.clone()).is_err(), "{name}: nothing to mend");
+            let drive = built(mended(&cut, weld)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(open_sides(&drive), 12, "{name}");
+        }
     }
 }
