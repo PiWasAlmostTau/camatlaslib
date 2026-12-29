@@ -38,7 +38,8 @@ the seventh on `fix/ring-windows`, the eighth on `fix/bull-nose`,
 the ninth on `fix/ramps-in-air`,
 the tenth on `fix/swarf-certificate`,
 the eleventh on `fix/trace-breakthrough`,
-the next six on `fix/finishing-gaps`, the rest on `fix/scallop-links`:
+the next six on `fix/finishing-gaps`, the next five on `fix/scallop-links`, the next three on
+`fix/waterline-links`, the rest on `fix/scallop-walls`:
 
 | What was wrong | What changed |
 |---|---|
@@ -67,6 +68,11 @@ the next six on `fix/finishing-gaps`, the rest on `fix/scallop-links`:
 | `Waterline` ramps down from the top of the stock again at every level it can't step down to, though the levels above have cut most of the way: the stock's cells beside a wall keep the wall's height | what those passes have cut counts as gone, for the height a ramp starts at, all along the loop, and for what a link may meet |
 | `Waterline` lifts and enters anew at every level of a straight wall, depending on where its contour starts: the same contour at two levels is not seen as one stack | a point just inside the contour is asked too |
 | `Waterline` with `slope_from_deg` ends a level early in a rounding the ball nearly fills: the contact jumps past steep surface | the level after such a jump over a rounding is cut too |
+| `Scallop` leaves 0.2 to 0.4 mm high on steep walls beside a rounding little larger than the ball: rings there are dropped as out of its reach | how far the ball rests from the contact is measured square to the surface, not straight up |
+| `Scallop` and `Geodesic` drop rings round a pocket's plane walls without a word: the ball reaches none of their corners, their only vertices | the pass between two such corners is looked at every half radius |
+| `Scallop` cuts conventional down a pocket's slopes and climb on its floor | a ring is turned by where on the ball it cuts, which on a slope is uphill of the axis |
+| `Scallop` and `Geodesic` inside slope limits run in waves with hooks: the edge of the area is a staircase of whole triangles, and every ring repeats it | the area ends where the surface itself has the limit's slope |
+| `steep_and_shallow` with rows leaves up to 0.3 mm in a fillet the ball just fits, unless a pencil pass follows | the pass along the boundary runs there too |
 
 ## Known and not fixed yet
 

@@ -2520,20 +2520,28 @@ pub(crate) fn passes(
     let mesh = match slopes {
         None => mesh,
         Some((lo, hi)) => {
-            let guard = 1e-9;
-            let kept: Vec<[Vec3; 3]> = mesh
-                .triangles
-                .iter()
-                .filter(|t| {
-                    let n = cross(sub(t[1], t[0]), sub(t[2], t[0]));
-                    let l = norm(n);
-                    l > 0. && {
-                        let slope = (n[2] / l).clamp(-1., 1.).acos();
-                        slope >= lo - guard && slope <= hi + guard
-                    }
-                })
-                .copied()
-                .collect();
+            // Cut where the smooth surface has the limit's slope; by whole
+            // faces where the mesh cannot say what that surface is.
+            let kept = match Drive::build(mesh, cancel) {
+                Ok(drive) => clip::sloped(&drive, lo, hi),
+                Err(e) if cancel.is_cancelled() => return Err(e),
+                Err(e) => {
+                    trace::line(|| format!("slope limits by whole faces: {e}"));
+                    let guard = 1e-9;
+                    mesh.triangles
+                        .iter()
+                        .filter(|t| {
+                            let n = cross(sub(t[1], t[0]), sub(t[2], t[0]));
+                            let l = norm(n);
+                            l > 0. && {
+                                let slope = (n[2] / l).clamp(-1., 1.).acos();
+                                slope >= lo - guard && slope <= hi + guard
+                            }
+                        })
+                        .copied()
+                        .collect()
+                }
+            };
             if kept.is_empty() {
                 return Err("geodesic finishing: no face of the target lies within slope_from_deg..slope_to_deg".into());
             }

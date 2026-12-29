@@ -274,6 +274,9 @@ const FIT_SHARE: f64 = 0.75;
 /// travels a few hundredths of a millimetre. So where the turn at the place
 /// found is too small, it is measured over the travel in which one pass
 /// leaves no more than `leave` (`FIT_TRAVEL`).
+///
+/// `through`: only where the contact slope goes past this one (radians from
+/// flat).
 #[allow(clippy::too_many_arguments)]
 fn crossing(
     surface: &PreparedSurface,
@@ -285,11 +288,18 @@ fn crossing(
     min_angle: f64,
     locate: f64,
     leave: f64,
+    through: Option<f64>,
     work: &mut SurfaceWork,
     cancel: &impl CancelSignal,
 ) -> Result<Option<Found>, String> {
     if angle(sa.n, sb.n) < min_angle {
         return Ok(None);
+    }
+    if let Some(slope) = through {
+        let steep = |s: &Sample| angle(s.n, [0., 0., 1.]) > slope;
+        if steep(sa) == steep(sb) {
+            return Ok(None);
+        }
     }
     let (mut p, mut q) = (a, b);
     let copy = |s: &Sample| Sample {
@@ -379,6 +389,8 @@ fn crossing(
 /// enough to find the crease at all (a crease shorter than a cell between
 /// two samples that rest on the same face is not seen).
 ///
+/// With `through`, only creases where the contact slope goes past this one.
+///
 /// Beside a wall a crease point is held off the wall by `locate` and the
 /// chords' sagitta: twice `locate` where the chords either side of it were
 /// refined, and the sample grid's sagitta bound where one was not.
@@ -392,6 +404,7 @@ pub(crate) fn creases(
     min_angle: f64,
     locate: f64,
     leave: f64,
+    through: Option<f64>,
     work: &mut SurfaceWork,
     cancel: &impl CancelSignal,
 ) -> Result<(Chains, Refined), String> {
@@ -453,6 +466,7 @@ pub(crate) fn creases(
                     min_angle,
                     locate,
                     leave,
+                    through,
                     work,
                     cancel,
                 )? {
@@ -564,7 +578,8 @@ pub(crate) fn creases(
                     sample(surface, q, radius, work, cancel)?,
                 );
                 let found = crossing(
-                    surface, p, q, &sp, &sq, radius, min_angle, locate, leave, work, cancel,
+                    surface, p, q, &sp, &sq, radius, min_angle, locate, leave, through, work,
+                    cancel,
                 )?;
                 let Some(found) = found else {
                     made.unrefined += 1;
@@ -631,6 +646,19 @@ const SLOPE_JUMP: f64 = 0.1;
 /// mesh's own facets meet at less).
 const SLOPE_EDGE: f64 = 0.3;
 
+/// A turn of the contact by this much (radians) in one place, through the
+/// threshold, is a crease between the steep and the shallow part
+/// (`creases`, `through`): 20 degrees, as for a pencil pass.
+pub(crate) const SLOPE_CREASE: f64 = std::f64::consts::PI / 9.;
+
+/// The length of a chain.
+pub(crate) fn length(chain: &[[f64; 2]]) -> f64 {
+    chain
+        .windows(2)
+        .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+        .sum()
+}
+
 /// The curves (XY) over `lo..hi` on which the ball's contact slope is
 /// `threshold` (radians from flat): the boundary between the steep and the
 /// shallow part of a surface (#47).
@@ -639,8 +667,8 @@ const SLOPE_EDGE: f64 = 0.3;
 /// ends are on either side of the threshold is bisected to `locate`, and
 /// the crossings are linked cell by cell. Where the slope jumps across the
 /// crossing (the ball goes from one face to another: a crease, the foot of
-/// a wall, the part's edge on the machining base) there is no such curve:
-/// passes on both sides end at the jump itself. Nor where the ball rolls
+/// a wall, the part's edge on the machining base) there is no such curve: a
+/// crease there is found by `creases`. Nor where the ball rolls
 /// over a sharp convex edge, its contact standing on the edge.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn slope_curves(
@@ -1023,6 +1051,7 @@ mod tests {
                 20f64.to_radians(),
                 locate,
                 locate,
+                None,
                 &mut work,
                 &cancel,
             )
@@ -1211,6 +1240,7 @@ mod tests {
             20f64.to_radians(),
             0.001,
             0.001,
+            None,
             &mut work,
             &cancel,
         )
@@ -1290,6 +1320,7 @@ mod tests {
             20f64.to_radians(),
             0.005,
             0.005 + error,
+            None,
             &mut work,
             &cancel,
         )
@@ -1359,6 +1390,7 @@ mod tests {
                 20f64.to_radians(),
                 0.001,
                 0.001,
+                None,
                 &mut work,
                 &cancel,
             )

@@ -3839,10 +3839,12 @@ threshold 30, as the distance from the part to the ball at its nearest
 
 The curve is found on the surface mesh, where the slope changes facet by
 facet, so the line where it is exactly the threshold wanders by a facet's
-width; the pass is that line smoothed over a ball radius. There is no such
-pass where the slope jumps (a crease, the foot of a wall, the part's edge)
-or where the ball only rolls over a sharp convex edge: the passes of both
-operations end at those themselves.
+width; the pass is that line smoothed over a ball radius. Where the slope
+goes past the threshold in one step, at the foot of a wall or in a fillet the
+ball just fits, the pass runs along that crease as a pencil pass does: the
+levels end up to a stepdown above it and the rows up to a stepover beside it.
+There is no such pass at the part's edge or where the ball only rolls over a
+sharp convex edge.
 
 `shallow="scallop"` cuts the shallow part in rings `stepover_mm` apart along
 the part, from its edge inward: an even finish whatever way the surface

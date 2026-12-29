@@ -124,6 +124,33 @@ class ScallopClimbsOnSlopesTest(unittest.TestCase):
         self.assertLess(self.turning(moves, -0.1, 0.01), -300)
 
 
+class ScallopAtASlopeLimitTest(unittest.TestCase):
+    def test_rings_inside_a_slope_limit_are_as_smooth_as_the_surface(self):
+        # A round bowl on a square mesh, cut to 25 degrees. By whole triangles the edge of that is a staircase, which
+        # every ring repeated, with a hook at each corner. Where the slope itself is 25 degrees it is a circle.
+        bowl = height_field(-18, 18, 1.5, lambda x, y: (x * x + y * y) / 40)
+        high = dict(RAMPED, feed_z_mm=22, retract_z_mm=26)
+        rings = camlib.Scallop(
+            "rings", ball(4), camlib.SurfaceMesh(bowl.triangles, 0.05), -1, 0.8, 30, slope_to_deg=25, **high
+        )
+        cuts = cutting(run(rings, (-18, -18, -1), (18, 18, 17))[0])
+        round_it = across = 0
+        for a, b in cuts:
+            middle = math.hypot(a[0] + b[0], a[1] + b[1])
+            if middle > 3:
+                along = (a[0] * b[1] - b[0] * a[1]) * 2 / middle
+                round_it += abs(along)
+                across += math.sqrt(max(math.dist(a[:2], b[:2]) ** 2 - along**2, 0))
+        self.assertGreater(round_it, 230)
+        self.assertLess(across, 0.15 * round_it)
+        points = [
+            (r * math.cos(t), r * math.sin(t), r * r / 40)
+            for r in np.arange(0.5, 9.2, 0.6)
+            for t in np.arange(0, 6.2, 0.4)
+        ]
+        self.assertLess(left_over(cuts, 4, np.array(points)).max(), 0.1)
+
+
 class ScallopUpASteepWallTest(unittest.TestCase):
     def left_in_a_trough(self, facet_deg, stepover, error):
         """The most a ball of radius 5.5 leaves in a trough of radius 7 between upright walls, meshed in facets."""
@@ -194,6 +221,42 @@ class SteepAndShallowScallopTest(unittest.TestCase):
         both = left_over(cutting(moves[0]) + cutting(moves[1]), 3, np.array(points))
         self.assertLess(both.max(), 0.09)
         self.assertLessEqual(lifts(moves[1]), 4)
+
+    def test_rows_and_levels_leave_no_strip_in_a_fillet_of_the_balls_radius(self):
+        # A channel with walls leaning out 10 degrees on fillets the ball just fits: one place for the ball, where its
+        # contact goes from floor to wall. The rows end up to a stepover beside it and the levels up to a stepdown
+        # above (the channel falls 1 in 10, so no level is its floor); the pass along the boundary was left out there and
+        # 0.3 mm stayed.
+        turns = [math.radians(5 * k) for k in range(17)]
+        half = [(10 + 5 * math.sin(t), 5 - 5 * math.cos(t)) for t in turns]
+        half.append((half[-1][0] + 8 * math.tan(math.radians(10)), half[-1][1] + 8))
+        profile = [(-x, z) for x, z in half[::-1]] + half
+        channel = faces(
+            *(((x, 0, z), (u, 0, w), (u, 30, w + 3), (x, 30, z + 3)) for (x, z), (u, w) in zip(profile, profile[1:]))
+        )
+        end = half[-1][0]
+        steep, shallow = camlib.steep_and_shallow(
+            "finish",
+            ball(5),
+            camlib.SurfaceMesh(channel.triangles, 0.01),
+            -1,
+            30,
+            top_z_mm=15,
+            bottom_z_mm=0.01,
+            stepdown_mm=0.9,
+            stepover_mm=0.9,
+            **dict(RAMPED, feed_z_mm=19),
+        )
+        cuts = []
+        for op in (steep, shallow):
+            cuts += cutting(run(op, (-end, 0, -1), (end, 30, 16))[0])
+        points = [
+            (side * (10 + 5 * math.sin(a)), y, 5 - 5 * math.cos(a) + y / 10)
+            for a in np.radians(range(0, 81, 4))
+            for y in range(4, 28, 4)
+            for side in (-1, 1)
+        ]
+        self.assertLess(left_over(cuts, 5, np.array(points)).max(), 0.05)
 
     def test_the_choices_are_named(self):
         with self.assertRaisesRegex(ValueError, "'parallel', 'scallop' or 'spiral'"):

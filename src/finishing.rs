@@ -2298,6 +2298,7 @@ impl ParallelPlan {
                 min_angle_deg.to_radians(),
                 op.path_error_mm,
                 op.path_error_mm + mesh.surface_error_mm,
+                None,
                 &mut slope_work,
                 cancel,
             )?;
@@ -2305,12 +2306,7 @@ impl ParallelPlan {
             passes = found
                 .into_iter()
                 // Shorter than the tool radius: a corner point, not a crease.
-                .filter(|c| {
-                    c.windows(2)
-                        .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
-                        .sum::<f64>()
-                        >= radius
-                })
+                .filter(|c| pencil::length(c) >= radius)
                 .collect();
             // Cut in the order that travels least between chains.
             passes = pencil::order(passes);
@@ -2529,17 +2525,37 @@ impl ParallelPlan {
                 let lo_xy = [spec.min_mm[0] - radius, spec.min_mm[1] - radius];
                 let hi_xy = [spec.max_mm[0] + radius, spec.max_mm[1] + radius];
                 let mut work = SurfaceWork::default();
-                let curves = pencil::order(pencil::slope_curves(
+                let grid = (radius / 4.).min((8. * radius * op.path_error_mm).sqrt());
+                let mut curves = pencil::slope_curves(
                     &surface,
                     lo_xy,
                     hi_xy,
-                    (radius / 4.).min((8. * radius * op.path_error_mm).sqrt()),
+                    grid,
                     inflated,
                     hi,
                     op.path_error_mm,
                     &mut work,
                     cancel,
-                )?);
+                )?;
+                // And where it goes past the limit in one step: the foot of
+                // a wall, a fillet the ball just fits. The levels above end
+                // up to a stepdown over it, the rows up to a stepover beside
+                // it, and what is between them no pass of either cuts.
+                let (creases, _) = pencil::creases(
+                    &surface,
+                    lo_xy,
+                    hi_xy,
+                    grid,
+                    inflated,
+                    pencil::SLOPE_CREASE,
+                    op.path_error_mm,
+                    op.path_error_mm + mesh.surface_error_mm,
+                    Some(hi),
+                    &mut work,
+                    cancel,
+                )?;
+                curves.extend(creases.into_iter().filter(|c| pencil::length(c) >= radius));
+                let curves = pencil::order(curves);
                 let (kept, left) =
                     sieve.sift(curves, false, ahead.workers, &mut slope_work, cancel)?;
                 for (total, more) in skipped.iter_mut().zip(left) {

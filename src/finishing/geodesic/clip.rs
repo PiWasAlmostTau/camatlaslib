@@ -26,6 +26,8 @@ pub(crate) type Margin<'a> = dyn Fn(Vec3, Vec3) -> Result<f64, String> + 'a;
 const ON_LINE: f64 = 0.02;
 /// Halvings of one edge at most: 2^24 times `size` is no part.
 const ROUNDS: usize = 24;
+/// A slope this near the limit (radians) is on it.
+const SLOPE_GUARD: f64 = 1e-9;
 const MOST_FACES: usize = 4_000_000;
 
 struct Cut<'a> {
@@ -280,6 +282,68 @@ pub(super) fn within(
         }
     }
     Ok(out)
+}
+
+/// The surface's faces cut to where its slope (radians from the horizontal) is
+/// within `lo..hi`, along the line where the smooth surface they stand for has
+/// that slope.
+///
+/// Whole faces, taken by their own slopes, end in teeth as long as the faces
+/// are, and every ring inward repeats them. The slope at a face's corners is
+/// that of `Drive::corner_normals`, the same for the faces that meet there
+/// without a crease, and even between them.
+pub(super) fn sloped(drive: &Drive, lo: f64, hi: f64) -> Vec<[Vec3; 3]> {
+    let mut out = vec![];
+    for (face, normals) in drive.t.iter().zip(&drive.corner_normals) {
+        let slopes = normals.map(|n| metallic::acos(n[2].clamp(-1., 1.)));
+        let mut kept: Vec<(u32, Vec3, f64)> = (0..3)
+            .map(|k| (face[k], drive.v[face[k] as usize], slopes[k]))
+            .collect();
+        for (limit, side) in [(hi, 1.), (lo, -1.)] {
+            // How far within the limit a corner is.
+            let room = |slope: f64| side * (limit - slope) + SLOPE_GUARD;
+            let mut next = Vec::with_capacity(kept.len() + 1);
+            for (i, &a) in kept.iter().enumerate() {
+                let b = kept[(i + 1) % kept.len()];
+                if room(a.2) >= 0. {
+                    next.push(a);
+                }
+                if room(a.2) * room(b.2) < 0. {
+                    // Worked out from the same end for both faces beside the
+                    // edge, and at that end when it is almost there.
+                    let (p, q) = if a.0 <= b.0 { (a, b) } else { (b, a) };
+                    let t = room(p.2) / (room(p.2) - room(q.2));
+                    let end = if t < ON_LINE {
+                        Some(p)
+                    } else if t > 1. - ON_LINE {
+                        Some(q)
+                    } else {
+                        None
+                    };
+                    match end {
+                        Some(end) if room(end.2) >= 0. => {}
+                        Some(end) => next.push((end.0, end.1, limit)),
+                        None => next.push((NONE, lerp(p.1, q.1, t), limit)),
+                    }
+                }
+            }
+            kept = next;
+            if kept.len() < 3 {
+                break;
+            }
+        }
+        for k in 1..kept.len().saturating_sub(1) {
+            let t = [kept[0].1, kept[k].1, kept[k + 1].1];
+            let n = cross(sub(t[1], t[0]), sub(t[2], t[0]));
+            let longest = (0..3)
+                .map(|i| norm(sub(t[(i + 1) % 3], t[i])))
+                .fold(0., f64::max);
+            if n[2] > 0. && norm(n) > 2. * drive.weld * longest {
+                out.push(t);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
