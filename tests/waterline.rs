@@ -327,6 +327,55 @@ fn fiber_contours_continue_through_cells_clear_at_the_radius() {
     }
 }
 #[test]
+fn a_sharp_inside_corner_does_not_refine_the_whole_level() {
+    // Two walls opening from each other at 12 degrees: outside them the
+    // contour runs into a narrow tongue whose tip crosses an edge of a coarse
+    // cell twice, or lies in a cell the neighbours know nothing of. Only the
+    // cells at the tip are split; every other cell of the level stays coarse,
+    // wherever the walls lie on the grid.
+    let cancel = AtomicBool::new(false);
+    let (sin, cos) = 12f64.to_radians().sin_cos();
+    for k in 0..24 {
+        let (x, y) = (3. + 0.031 * k as f64, 4.5 + 0.017 * k as f64);
+        let walls = [
+            [[x, y], [x + 14., y], [x + 14., y - 1.]],
+            [[x, y], [x + 14. * cos, y + 14. * sin], [x + 12. * cos, y + 14. * sin + 1.]],
+        ];
+        let mesh = SurfaceMesh {
+            version: 1,
+            units: "mm".into(),
+            surface_error_mm: 0.,
+            source: serde_json::Value::Null,
+            triangles: walls.map(|t| t.map(|p| [p[0], p[1], 8.])).to_vec().into(),
+        };
+        let surface = mesh.prepare(0., 1e-5, &cancel).unwrap();
+        let mut o = options(7., false);
+        o.radius_mm = 0.505;
+        o.protected_radius_mm = 0.50016;
+        let contour = prepare_contours(&surface, o, &cancel).unwrap();
+        assert!(contour.report.finest_cell_mm > 0.25, "{k}: {:?}", contour.report);
+        assert_eq!(contour.loops.len(), 1, "{k}");
+        // The contour goes in to the tip of the tongue, where a cutter
+        // touches both walls: 0.505 / sin(6 degrees) from where they meet.
+        let tip = 0.505 / 6f64.to_radians().sin();
+        let tip = [x + tip * 6f64.to_radians().cos(), y + tip * 6f64.to_radians().sin()];
+        let ring = &contour.loops[0];
+        let near = |p: &[f64; 2]| (p[0] - tip[0]).hypot(p[1] - tip[1]);
+        assert!(ring.iter().map(near).fold(f64::INFINITY, f64::min) < 0.12, "{k}");
+        for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)).take(ring.len()) {
+            for i in 0..=20 {
+                let t = f64::from(i) / 20.;
+                let p = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+                let d = walls.iter().map(|w| triangle_distance(*w, p)).fold(f64::INFINITY, f64::min);
+                assert!(
+                    d >= o.protected_radius_mm - 1e-8 && d <= o.radius_mm + o.normal_error_mm + 1e-8,
+                    "{k}: {p:?} {d}"
+                );
+            }
+        }
+    }
+}
+#[test]
 fn reported_normal_excess_covers_every_emitted_point() {
     // Unsimplified, so the loop is the fiber trace itself: the reported
     // excess bounds how far out of the inflated radius each point is,
@@ -2247,10 +2296,14 @@ fn levels_link_with_a_ramp_that_the_next_level_recuts() {
                 None => ((za - zb) / 3f64.to_radians().tan()).min(lap_length),
                 Some(_) => (za - zb) / angle.tan(),
             };
-            // Never shorter (steeper) than the angle; the split moves up
-            // onto a loop vertex within 0.005 mm (SNAP_MM), never further.
+            // Never shorter (steeper) than the angle; the split moves up onto
+            // a loop vertex within 0.005 mm (SNAP_MM), or onto the next one
+            // where it would leave a move that short after a vertex.
+            let (a, b) = (motions[i - 1].curve.start(), motions[i - 1].curve.end());
+            let past_vertex = expected - (length - (b[0] - a[0]).hypot(b[1] - a[1]));
             assert!(
-                length >= expected - 1e-6 && length <= expected + 0.005 + 1e-6,
+                length >= expected - 1e-6
+                    && (length <= expected + 0.005 + 1e-6 || (0. ..0.005).contains(&past_vertex)),
                 "ramp {length} mm, expected {expected} ({entry:?})"
             );
             // No retract between the levels.

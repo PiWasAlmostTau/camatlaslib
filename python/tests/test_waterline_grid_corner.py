@@ -3,8 +3,8 @@
 `support/cone_waterline.py`: a cone standing on the centre of the stock, so on a corner of the grid the levels are
 contoured on. A level's contour that crosses a cell's edge at the corner itself cannot be proven in that cell, nor
 in any cell it is halved into (the corner is theirs too), so such a level ran down to the finest grid: some hundred
-thousand cells where a few thousand do. On a 0.005 mm mesh 4 levels of 50 did, and took two thirds of 107 s. The
-level is now contoured on a grid moved by an irrational part of a cell: the same level set, proven on other cells.
+thousand cells where a few thousand do. On a 0.005 mm mesh 4 levels of 50 did, and took two thirds of 107 s. A
+crossing that near a corner is now taken as at the corner.
 
 The cut is checked against the cone itself: on every level pass the ball is on the cone.
 """
@@ -62,8 +62,6 @@ class GridCornerTest(unittest.TestCase):
         for row in rows:
             self.assertGreater(row["finest_cell_mm"], 0.1, row["tip_z_mm"])
             self.assertLess(row["grid_cells"], 20_000, row["tip_z_mm"])
-        # Some of these levels do meet a grid corner, and say that their grid was moved.
-        self.assertGreater(sum(1 for row in rows if row.get("grid_moves")), 0)
         # Measured: 319 million distance tests for these eight levels and their in-between ones; the two levels at
         # the corners alone took 1,126 million on the finest grid.
         self.assertLess(self.report["work"]["distance_tests"], 700_000_000)

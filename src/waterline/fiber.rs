@@ -9,10 +9,13 @@
 //! in full: the part of it outside the contour is clear of the part at the
 //! protected radius (filled triangles), the part inside is within the inflated
 //! radius plus the contour error of the part (a single-prism witness, whose
-//! distance is convex). A cell that cannot be proven makes the level try again
-//! on cells half the size, down to the quad tree's finest cells.
+//! distance is convex). A cell that cannot be proven is split into quarters,
+//! which keep the crossings on its own edges, so its neighbours still meet it.
+//! Where the contour turns out to cross an edge twice, the edge is halved for
+//! both of its cells. Where that does not do either, the level tries again on
+//! cells half the size, down to the quad tree's finest cells.
 use super::*;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub(super) struct Fiber<'a> {
     pub surface: &'a PreparedSurface,
@@ -23,16 +26,16 @@ pub(super) struct Fiber<'a> {
     pub protected: f64,
     pub error: f64,
     pub tolerance: f64,
-    /// Set when a cell was given up because the contour crosses one of its
-    /// edges at the corner itself (`cell`): no smaller cell helps there, as
-    /// a cell's corner is a corner of every cell it is halved into.
-    pub at_corner: std::sync::atomic::AtomicBool,
 }
 
 /// A cell edge, in finest-grid units: horizontal (y fixed) or vertical (x
 /// fixed), from `a` to `a + size` along the free axis. Both cells sharing an
 /// edge look it up by the same key, so their chords meet exactly.
 type EdgeKey = (bool, u32, u32, u32);
+
+/// A cell's chords (start edge, end edge, points from the start crossing to
+/// the end one) and how far they leave the part at most.
+type CellPieces = (Vec<(EdgeKey, EdgeKey, Vec<Point>)>, f64);
 
 pub(super) struct Solved {
     pub loops: Vec<Vec<Point>>,
@@ -240,44 +243,82 @@ impl Fiber<'_> {
         for (k, p) in edge_keys.iter().zip(flat) {
             crossings.insert(*k, p);
         }
-        // Every cell: its chords, refined and proven.
-        let results = crate::roughing::parallel::ordered(
-            cells.len().div_ceil(16),
-            workers,
-            cancel,
-            |chunk, signal| {
-                let mut w = SurfaceWork::default();
-                let mut out = vec![];
-                for &(x, y) in &cells[chunk * 16..((chunk + 1) * 16).min(cells.len())] {
-                    let stop = || signal.is_cancelled();
-                    match self.cell(x, y, size, &corners, &crossings, &mut w, &stop) {
-                        Ok(Some(r)) => out.push(r),
-                        Ok(None) => return Ok((None, w)),
-                        Err(e) => return Err(e),
+        // Every cell: its chords, refined and proven. A cell that finds an
+        // edge crossed twice asks for it to be halved, and both of the edge's
+        // cells are done again, until no cell asks.
+        let index: HashMap<(u32, u32), usize> =
+            cells.iter().enumerate().map(|(i, c)| (*c, i)).collect();
+        let mut done: Vec<Option<CellPieces>> =
+            std::iter::repeat_with(|| None).take(cells.len()).collect();
+        let mut halved: HashSet<EdgeKey> = HashSet::new();
+        let mut todo: Vec<usize> = (0..cells.len()).collect();
+        while !todo.is_empty() {
+            let results = crate::roughing::parallel::ordered(
+                todo.len().div_ceil(16),
+                workers,
+                cancel,
+                |chunk, signal| {
+                    let mut w = SurfaceWork::default();
+                    let (mut out, mut asked) = (vec![], vec![]);
+                    for &i in &todo[chunk * 16..((chunk + 1) * 16).min(todo.len())] {
+                        let stop = || signal.is_cancelled();
+                        let (x, y) = cells[i];
+                        let before = asked.len();
+                        let r = self.cell(
+                            [x, y, size],
+                            &corners,
+                            &crossings,
+                            &halved,
+                            &mut asked,
+                            &mut w,
+                            &stop,
+                        )?;
+                        if r.is_none() && asked.len() == before {
+                            return Ok((None, asked, w));
+                        }
+                        out.push((i, r));
+                    }
+                    Ok((Some(out), asked, w))
+                },
+                |_| Ok(()),
+            )?;
+            let mut proven = true;
+            let mut again = BTreeSet::new();
+            for (r, asked, w) in results {
+                // Every chunk's work counts, proven or not.
+                work = sum(work, w);
+                match r {
+                    Some(r) => {
+                        for (i, r) in r {
+                            done[i] = r;
+                        }
+                    }
+                    None => proven = false,
+                }
+                for key in asked {
+                    if halved.insert(key) {
+                        again.extend(
+                            beside(key, size)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|c| index.get(&c)),
+                        );
                     }
                 }
-                Ok((Some(out), w))
-            },
-            |_| Ok(()),
-        )?;
+            }
+            if !proven {
+                return Ok((Err(Refine::Cell), work));
+            }
+            todo = again.into_iter().collect();
+        }
         let mut pieces = vec![];
         let mut excess = 0f64;
-        let mut proven = true;
-        for (r, w) in results {
-            // Every chunk's work counts, proven or not.
-            work = sum(work, w);
-            match r {
-                Some(r) => {
-                    for (cell_pieces, e) in r {
-                        excess = excess.max(e);
-                        pieces.extend(cell_pieces);
-                    }
-                }
-                None => proven = false,
-            }
-        }
-        if !proven {
-            return Ok((Err(Refine::Cell), work));
+        for cell in done {
+            let Some((cell_pieces, e)) = cell else {
+                return Ok((Err(Refine::Cell), work));
+            };
+            excess = excess.max(e);
+            pieces.extend(cell_pieces);
         }
         // Join the chords into loops at their shared crossings.
         let mut by_start: HashMap<EdgeKey, usize> = HashMap::with_capacity(pieces.len());
@@ -355,11 +396,121 @@ impl Fiber<'_> {
         ))
     }
 
+    /// One cell (its corner and size), in quarters where it cannot be proven
+    /// whole; `None` when they cannot be proven either, or when an edge the
+    /// contour crosses twice has to be halved first: the edges `asked` for.
+    /// A hard spot (a sharp inside corner of the contour) is small, and
+    /// halving every cell of the level for it, again and again, made one level
+    /// take a hundred times as long as its neighbours.
+    #[allow(clippy::too_many_arguments)]
+    fn cell(
+        &self,
+        [x, y, s]: [u32; 3],
+        corners: &HashMap<[u32; 2], f64>,
+        crossings: &HashMap<EdgeKey, Point>,
+        halved: &HashSet<EdgeKey>,
+        asked: &mut Vec<EdgeKey>,
+        work: &mut SurfaceWork,
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<CellPieces>, String> {
+        let own = [
+            (true, y, x, s),
+            (true, y + s, x, s),
+            (false, x, y, s),
+            (false, x + s, y, s),
+        ];
+        if !own.iter().any(|key| halved.contains(key)) {
+            let whole = self.whole_cell(x, y, s, corners, crossings, work, cancel)?;
+            if whole.is_some() {
+                return Ok(whole);
+            }
+        }
+        if s < 2 {
+            return Ok(None);
+        }
+        let h = s / 2;
+        let mut near: HashMap<[u32; 2], f64> = HashMap::with_capacity(9);
+        for (i, j) in (0..3).flat_map(|i| (0..3).map(move |j| (i, j))) {
+            let k = [x + i * h, y + j * h];
+            let d = if i != 1 && j != 1 {
+                corners[&k]
+            } else {
+                self.distance(self.at(k), work, cancel)?.0
+            };
+            near.insert(k, d);
+        }
+        let mut cut: HashMap<EdgeKey, Point> = HashMap::with_capacity(8);
+        // The halves of the cell's own edges that stay whole, by those edges.
+        let mut whole_edge: HashMap<EdgeKey, EdgeKey> = HashMap::with_capacity(8);
+        let mut open = vec![
+            (true, y + h, x, h),
+            (true, y + h, x + h, h),
+            (false, x + h, y, h),
+            (false, x + h, y + h, h),
+        ];
+        let before = asked.len();
+        for key in own {
+            let (horizontal, fixed, from, _) = key;
+            let halves = [
+                (horizontal, fixed, from, h),
+                (horizontal, fixed, from + h, h),
+            ];
+            if halved.contains(&key) {
+                open.extend(halves);
+                continue;
+            }
+            let changes = halves.map(|half| {
+                let (a, b) = ends(half);
+                self.inside(near[&a]) != self.inside(near[&b])
+            });
+            whole_edge.extend(halves.map(|half| (half, key)));
+            let expected = crossings.get(&key).map_or([false; 2], |p| {
+                let along = usize::from(!horizontal);
+                let first = p[along] <= self.at(ends(halves[0]).1)[along];
+                cut.insert(halves[usize::from(!first)], *p);
+                [first, !first]
+            });
+            if changes != expected {
+                asked.push(key);
+            }
+        }
+        if asked.len() > before {
+            return Ok(None);
+        }
+        for key in open {
+            let (a, b) = ends(key);
+            let (a, b) = match (self.inside(near[&a]), self.inside(near[&b])) {
+                (true, false) => (a, b),
+                (false, true) => (b, a),
+                _ => continue,
+            };
+            cut.insert(key, self.crossing(self.at(a), self.at(b), work, cancel)?);
+        }
+        let outer = |k: EdgeKey| whole_edge.get(&k).copied().unwrap_or(k);
+        let (mut pieces, mut excess) = (vec![], 0f64);
+        for (qx, qy) in [(x, y), (x + h, y), (x, y + h), (x + h, y + h)] {
+            let quarter = self.cell([qx, qy, h], &near, &cut, halved, asked, work, cancel)?;
+            let Some((quarter, e)) = quarter else {
+                for key in &mut asked[before..] {
+                    *key = outer(*key);
+                }
+                return Ok(None);
+            };
+            excess = excess.max(e);
+            pieces.extend(
+                quarter
+                    .into_iter()
+                    .map(|(a, b, line)| (outer(a), outer(b), line)),
+            );
+        }
+        Ok(Some((pieces, excess)))
+    }
+
     /// One cell: `None` when it cannot be proven at this size. Each piece is
     /// (start edge, end edge, points from the start crossing to the end one),
     /// the inside on its left.
-    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-    fn cell(
+    #[allow(clippy::too_many_arguments)]
+    fn whole_cell(
         &self,
         x: u32,
         y: u32,
@@ -368,7 +519,7 @@ impl Fiber<'_> {
         crossings: &HashMap<EdgeKey, Point>,
         work: &mut SurfaceWork,
         cancel: &impl CancelSignal,
-    ) -> Result<Option<(Vec<(EdgeKey, EdgeKey, Vec<Point>)>, f64)>, String> {
+    ) -> Result<Option<CellPieces>, String> {
         // Counter-clockwise: corners c0..c3 and the edge after each.
         let c = [[x, y], [x + s, y], [x + s, y + s], [x, y + s]];
         let edges: [EdgeKey; 4] = [
@@ -393,6 +544,9 @@ impl Fiber<'_> {
         let n = cross.len();
         let mut chords: Vec<(usize, usize)> = vec![]; // (exit, entry) crossing indices
         if n == 2 || n == 4 {
+            if n == 4 && s < 2 {
+                return Ok(None); // no grid point in its middle
+            }
             let center_inside = if n == 4 {
                 let m = self.at([x + s / 2, y + s / 2]);
                 let mid = [m[0], m[1]];
@@ -472,12 +626,13 @@ impl Fiber<'_> {
                     let q = self.at(corner);
                     let p = line[i];
                     let left = metallic::hypot(q[0] - p[0], q[1] - p[1]);
-                    // Near the corner, half way to it.
+                    // Near the corner, half way to it; at the corner, the
+                    // corner itself: what is left out lies within a few
+                    // tolerances of the chord's end, far within the error.
                     let step = w.min(left / 2.);
                     if step <= 4. * self.tolerance {
-                        self.at_corner
-                            .store(true, std::sync::atomic::Ordering::Relaxed);
-                        return Ok(None);
+                        out.push(q);
+                        continue;
                     }
                     out.push([
                         p[0] + (q[0] - p[0]) * step / left,
@@ -838,6 +993,23 @@ fn ends(key: EdgeKey) -> ([u32; 2], [u32; 2]) {
     }
 }
 
+/// The cells of size `s` an edge lies on or in: two where it is on their
+/// common side.
+fn beside(key: EdgeKey, s: u32) -> [Option<(u32, u32)>; 2] {
+    let (horizontal, fixed, from, _) = key;
+    let along = from - from % s;
+    let across = fixed - fixed % s;
+    let cell = |across| {
+        if horizontal {
+            (along, across)
+        } else {
+            (across, along)
+        }
+    };
+    let other = (fixed == across).then(|| across.checked_sub(s)).flatten();
+    [Some(cell(across)), other.map(cell)]
+}
+
 fn cross2(o: Point, a: Point, b: Point) -> f64 {
     (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
 }
@@ -927,7 +1099,6 @@ mod tests {
             protected: 2.00016,
             error: 0.01,
             tolerance: 1e-5,
-            at_corner: std::sync::atomic::AtomicBool::new(false),
         };
         // One 0.64 mm cell from (11.98, 7.9) holds both pins, clear of its
         // corners by more than the level.

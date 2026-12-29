@@ -56,8 +56,7 @@ pub struct LevelReport {
     pub removed_vertices: usize,
     pub max_normal_excess_mm: f64,
     /// How many times the grid was moved before the level was proven on
-    /// coarse cells (`prepare_contours_with`, #46): the contour crossed a
-    /// cell's edge at its corner on the grids before. Skipped when 0.
+    /// coarse cells (`prepare_contours_with`, #46). Skipped when 0.
     #[serde(skip_serializing_if = "is_zero")]
     pub grid_moves: usize,
     pub work: SurfaceWork,
@@ -400,15 +399,11 @@ pub fn prepare_contours_with(
     workers: usize,
     cancel: &impl CancelSignal,
 ) -> Result<WaterlineContours, String> {
-    // A contour that crosses a cell's edge at the cell's corner cannot be
-    // proven in that cell, nor in any cell it is halved into: the corner is
-    // theirs too. Halving then runs down to the finest grid, some hundred
-    // thousand cells where a few thousand do (#46: 4 levels of 50 on a cone
-    // set on the grid's centre took two thirds of the planning). Such a
-    // level is contoured on a grid moved by an irrational part of a fiber
-    // cell instead: the contour is the same level set, proven on other
-    // cells. Only where the moved grids meet a corner too is it halved, as
-    // before.
+    // A level some cell of which cannot be proven, nor the quarters it is
+    // split into, is halved as a whole down to the finest grid at worst: some
+    // hundred thousand cells where a few thousand do (#46). First it is
+    // contoured on a grid moved by an irrational part of a fiber cell: the
+    // contour is the same level set, proven on other cells.
     for (k, part) in GRID_MOVES.iter().enumerate() {
         let mut moved = o;
         moved.xy_min_mm[0] -= part[0] * FIBER_CELL_MM;
@@ -432,8 +427,7 @@ const GRID_MOVES: [[f64; 2]; 3] = [
 ];
 
 /// `prepare_contours_with` on the grid `o` gives. `or_move`: return None,
-/// for the caller to move the grid, where the coarse cells cannot be proven
-/// because the contour passes through a cell corner.
+/// for the caller to move the grid, where the coarse cells cannot be proven.
 fn contours_on_grid(
     surface: &PreparedSurface,
     o: ContourOptions,
@@ -499,7 +493,6 @@ fn contours_on_grid(
         protected: o.protected_radius_mm,
         error: o.normal_error_mm,
         tolerance: o.tolerance_mm,
-        at_corner: std::sync::atomic::AtomicBool::new(false),
     };
     // A cell is skipped only when it is clear of the fiber level (half the
     // contour error beyond the inflated radius), which the fiber contours
@@ -670,7 +663,7 @@ fn contours_on_grid(
             }
             Err(fiber::Refine::Fatal(e)) => return Err(e),
             Err(fiber::Refine::Cell) => {
-                if or_move && fiber.at_corner.load(std::sync::atomic::Ordering::Relaxed) {
+                if or_move {
                     return Ok(None);
                 }
             }

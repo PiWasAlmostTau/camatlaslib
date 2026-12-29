@@ -4191,17 +4191,18 @@ cell is then proven whole: what lies inside its chords is within the
 contour error of the part, and what lies beyond them, past a copy moved out
 by the contour error, is clear of it at the full offset, so no island or
 hole is left out unless it lies within the contour error of a chord. A
-level with any cell that cannot be proven is redone on cells half the size,
-down to the grid's finest cells, which are traced as before. One case no
-halving helps: a contour that crosses a cell's edge at the cell's corner,
-since that corner is a corner of every cell it is halved into (a part set on
-the middle of its stock puts its levels there). Such a level is contoured on
-a grid moved by an irrational part of a cell, up to twice (#46), and the
-level's report says so (`grid_moves`); only if the moved grids meet a corner
-too is it halved. Convex corners
+cell that cannot be proven, at a sharp inside corner say, is split into
+quarters, and those again; where the contour turns out to cross one of its
+edges twice, that edge is halved for the cell beside it too. The rest of the
+level stays on the coarse cells. (Halving them all for one corner made a
+level take up to a hundred times as long.) A level that still cannot be
+proven is contoured on a grid moved by an irrational part of a cell, up to
+twice (#46), and the level's report says so (`grid_moves`); after that it is
+redone on cells half the size, down to the grid's finest cells, which are
+traced as before. Convex corners
 then move out to 0.85 of the contour error where both their chords stay
 proven, before simplification. The report's `finest_cell_mm` is the cell
-size the level was finished at. On the `waterline` and `waterline-dense`
+size the level was finished at, not counting cells split on their own. On the `waterline` and `waterline-dense`
 benchmarks this plans the contours 3.6 to 3.8 times faster with the same
 cycle time to within about 1%; on a 51,000-triangle dome a level takes
 about an eighth of the time, with about a third of the contour points.
