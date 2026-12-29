@@ -2,10 +2,10 @@
   "name": "pencil-rest",
   "operations": {
     "large": {
-      "air_cut_mm": 4.117,
-      "cut_mm": 62.068,
-      "cycle_seconds_exact_stop": 10.954,
-      "cycle_seconds_tangent": 10.866,
+      "air_cut_mm": 3.206,
+      "cut_mm": 61.034,
+      "cycle_seconds_exact_stop": 10.54,
+      "cycle_seconds_tangent": 10.453,
       "link_mm": 0.0,
       "moves": 141,
       "plunges": 34,
@@ -14,21 +14,21 @@
       "retracts": 2
     },
     "rest": {
-      "air_cut_mm": 119.055,
-      "cut_mm": 289.338,
-      "cycle_seconds_exact_stop": 59.299,
-      "cycle_seconds_tangent": 55.072,
+      "air_cut_mm": 115.987,
+      "cut_mm": 286.27,
+      "cycle_seconds_exact_stop": 58.152,
+      "cycle_seconds_tangent": 53.869,
       "link_mm": 0.0,
-      "moves": 1023,
-      "plunges": 110,
+      "moves": 1055,
+      "plunges": 142,
       "rapid_mm": 47.013,
       "removed_mm3": 6.984,
       "retracts": 18
     }
   },
   "toolpath": {
-    "cycle_seconds_exact_stop": 70.253,
-    "cycle_seconds_tangent": 65.938,
+    "cycle_seconds_exact_stop": 68.692,
+    "cycle_seconds_tangent": 64.322,
     "material": {
       "leftover_mm3": [
         54.678,
@@ -39,8 +39,8 @@
         14.118
       ]
     },
-    "moves": 1164,
+    "moves": 1196,
     "post_error": null,
-    "posted_blocks": 1195
+    "posted_blocks": 1227
   }
 }

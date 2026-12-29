@@ -58,14 +58,15 @@ def ramp_legs(plunges, angle_deg):
 
 @unittest.skipIf(cq is None, "needs CadQuery")
 class PatternRampEntryTest(unittest.TestCase):
-    def test_a_geodesic_pass_too_short_to_reverse_a_ramp_on_is_ramped_into_along_its_lead_in(self):
+    def test_a_geodesic_pass_too_short_to_reverse_a_ramp_on_does_not_refuse_the_job(self):
         # #586: a 4 mm-step rough leaves terraces on the ridge's flanks, and
         # Geodesic from the boundary has a pass piece 0.22 mm long at the
         # foot of a flank near the part's end, under 2.1 mm of that stock. A
         # 3 degree ramp along it would have to turn back on a span shorter
         # than min_length_mm, and the whole operation was refused ("the path
-        # there is 0.2202 mm long, shorter than ... min_length_mm"). It is
-        # now ramped into along its lead-in line, and the job is released.
+        # there is 0.2202 mm long, shorter than ... min_length_mm"). It was
+        # then ramped into along its lead-in line (the test below); it is now
+        # cut out and back from the ring beside it, with no entry of its own.
         from camlib.cadquery import export_surface_mesh
         from camlib.tools import BallEndMill, EndMill, HolderSection, ToolAssembly
 
@@ -136,13 +137,56 @@ class PatternRampEntryTest(unittest.TestCase):
                     plunges.append(motion if motion["kind"] == "plunge" else None)
             self.assertTrue(sim.state.finished)
         report = reports["geo"]
-        self.assertGreater(report["lead_in_ramps"], 0)
-        self.assertGreaterEqual(report["ramped_entries"], report["lead_in_ramps"])
+        self.assertGreater(report["ramped_entries"], 0)
         # Independently of the plan: every ramp move keeps the 3 degree
         # angle, and every ramp that turns back does so only after
         # travelling at least min_length_mm.
         legs = ramp_legs(plunges, 3)
         self.assertTrue(all(leg >= minimum - 1e-6 for leg in legs), legs)
+
+    def test_a_path_too_short_to_reverse_a_ramp_on_is_ramped_into_along_its_lead_in(self):
+        # A path 0.22 mm long, 2 mm under the top of a block.
+        plate = camlib.SurfaceMesh(
+            (
+                ((-30.0, -30.0, 0.0), (30.0, -30.0, 0.0), (30.0, 30.0, 0.0)),
+                ((-30.0, -30.0, 0.0), (30.0, 30.0, 0.0), (-30.0, 30.0, 0.0)),
+            ),
+            0.0,
+        )
+        cutter = camlib.BallEndMill("b", diameter=6, flute_length=30, overall_length=80)
+        ball = camlib.ToolAssembly("b", cutter, 40, 60, (camlib.HolderSection(40, 60, 8, 8),))
+        dot = camlib.Project(
+            "dot",
+            ball,
+            plate,
+            -2,
+            30,
+            paths=(camlib.TracePath((0, 0), (camlib.TraceLine((0.22, 0)),)),),
+            entry=camlib.RampEntry(3, min_length_mm=1),
+            feed_mm_min=600,
+            plunge_mm_min=200,
+            spindle_rpm=7500,
+            coolant="flood",
+            tool_number=1,
+            length_register=1,
+        )
+        report, plunges = None, []
+        with Simulation(
+            stock=camlib.StockSpec((-30, -30, -2), (30, 30, 2), 0.5),
+            tools=(ball,),
+            operations=(dot,),
+            revision="1",
+            initial_position_mm=(0, 0, 40),
+        ) as sim:
+            for update in sim.run_operations():
+                if isinstance(update, OperationUpdate) and update.stage == "end":
+                    report = update.report
+                motion = getattr(update, "motion", None)
+                if motion is not None:
+                    plunges.append(motion if motion["kind"] == "plunge" else None)
+        self.assertEqual(report["lead_in_ramps"], 1)
+        self.assertGreaterEqual(report["ramped_entries"], report["lead_in_ramps"])
+        self.assertTrue(all(leg >= 1 - 1e-6 for leg in ramp_legs(plunges, 3)))
 
 
 if __name__ == "__main__":

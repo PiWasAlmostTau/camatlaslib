@@ -2,21 +2,21 @@
   "name": "project",
   "operations": {
     "project": {
-      "air_cut_mm": 26.329,
-      "cut_mm": 80.356,
-      "cycle_seconds_exact_stop": 18.189,
-      "cycle_seconds_tangent": 18.019,
+      "air_cut_mm": 27.644,
+      "cut_mm": 81.671,
+      "cycle_seconds_exact_stop": 18.768,
+      "cycle_seconds_tangent": 18.598,
       "link_mm": 0.0,
-      "moves": 186,
-      "plunges": 88,
+      "moves": 207,
+      "plunges": 109,
       "rapid_mm": 21.121,
       "removed_mm3": 2.088,
       "retracts": 4
     }
   },
   "toolpath": {
-    "cycle_seconds_exact_stop": 18.189,
-    "cycle_seconds_tangent": 18.019,
+    "cycle_seconds_exact_stop": 18.768,
+    "cycle_seconds_tangent": 18.598,
     "material": {
       "leftover_mm3": [
         5.026,
@@ -27,8 +27,8 @@
         30.9
       ]
     },
-    "moves": 186,
+    "moves": 207,
     "post_error": null,
-    "posted_blocks": 209
+    "posted_blocks": 230
   }
 }
