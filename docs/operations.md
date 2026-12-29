@@ -4054,8 +4054,9 @@ onto it) only where the stock under the ball there is at or below the level
 and the whole lead meets no stock above the level - pure air; a closed loop
 with no such point beside its start is sampled along its whole length and its
 start moves to the first one (`moved_entries`). Otherwise the ball plunges at
-the loop start to the lowest height the stock under it there is clear at (at
-most the feed height, so in air) and ramps down along the loop to the level at
+the loop start to the lowest height it stands clear of the stock at there (at
+most the feed height, so in air; a wall already cut to size beside the loop is
+the part, not stock) and ramps down along the loop to the level at
 the ramp angle as above; an open run goes along itself to half the depth and
 back to its start, at the same angle - then cuts it (`helical_entries`). An
 open run too short for that ramp (see above) ramps the same way along the
@@ -4127,6 +4128,14 @@ coarse stepdowns every wall that is not exactly vertical gets extra levels (a
 planning time grow on drafted or curved parts; once the stepdown is fine
 enough that the wall scallop's gain is under the tolerance, no sub-levels are
 added and the cycle is unchanged.
+
+The level under the last one inside `slope_from_deg` (fork): where the ball
+nearly fills a rounding, one step down takes its contact from the wall right
+over to the floor's side of it, past steep surface neither level touches. A
+main level's part under the limit is therefore still cut where the level above
+is within the limits and the two contacts are more than
+`2 * gap / sin(slope_from_deg)` apart, twice the spacing of levels on the
+least steep slope cut.
 
 Foot levels (#552), ball end mills: a level whose ball comes within the
 contours' clearance (radius plus stock to leave, surface error and margin) of

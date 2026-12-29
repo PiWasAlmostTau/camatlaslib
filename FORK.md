@@ -64,6 +64,8 @@ the next six on `fix/finishing-gaps`, the rest on `fix/scallop-links`:
 | `Scallop` crashes on a ring drawn together to a point, and refuses rings about the origin ("query coordinates must be finite") | such a ring is left out; a length of rounding is 0 |
 | a ramp into a bent pass is reached straight across the bend, through an avoid area or standing stock | along the pass |
 | `steep_and_shallow` offers rows or a spiral for the shallow part | also `shallow="scallop"` |
+| `Waterline` ramps down from the top of the wall again at every level it can't step down to: the finished wall counts as stock standing beside the loop | where the part itself fills a stock cell it is not stock, for the height a ramp starts at and for what a link may meet |
+| `Waterline` with `slope_from_deg` ends a level early in a rounding the ball nearly fills: the contact jumps past steep surface | the level after such a jump is cut too |
 
 ## Known and not fixed yet
 
@@ -78,7 +80,7 @@ Worst first, as Atlas meets them:
 4. `Roughing` and `AdaptivePocket` take no bull nose. What one cut is not known to later proofs: a pocket or a wall
    deeper than its flutes is refused.
 5. `Waterline` judges slope limits every quarter radius along a contour, so it can stop that much short of them.
-   How much it ramps between levels on open walls is not looked into yet.
+   Over a wall with much stock left on it, it still lifts and enters each level on its own.
 6. `Scallop` can take minutes. A panic was seen once and has not been reproduced.
 7. `Pocket` fails to offset some valid outlines.
 8. `Trace` lifts to the top between levels in the same place.

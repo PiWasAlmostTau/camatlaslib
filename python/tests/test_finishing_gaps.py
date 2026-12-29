@@ -323,5 +323,99 @@ class RampOntoABentPassTest(unittest.TestCase):
                     self.assertGreater(away, 3 - 1e-3, (move["kind"], x, y, z))
 
 
+class WaterlineBesideAFinishedWallTest(unittest.TestCase):
+    def test_a_way_down_starts_where_the_stock_stands_not_at_the_walls_top(self):
+        # A slot with steep walls, its upper half cut by one operation and its lower half by the next. The next one's
+        # first level is 1 mm under what is cut; the finished wall over it is no stock to ramp down through.
+        def ring(z):
+            x, y = 15 + z * math.tan(math.radians(10)), 5 + z * math.tan(math.radians(10))
+            return ((-x, -y, z), (x, -y, z), (x, y, z), (-x, y, z))
+
+        top, foot, rim = ring(0), ring(-14), ((-25, -15, 0), (25, -15, 0), (25, 15, 0), (-25, 15, 0))
+        slot = faces(
+            *((foot[k - 1], foot[k], top[k], top[k - 1]) for k in range(4)),
+            *((top[k - 1], top[k], rim[k], rim[k - 1]) for k in range(4)),
+            foot,
+        )
+        tool = ball(2.5)
+        halves = [
+            camlib.Waterline(
+                name,
+                tool,
+                slot,
+                floor_z_mm=-14,
+                top_z_mm=high,
+                bottom_z_mm=low,
+                stepdown_mm=1,
+                clearance_z_mm=30,
+                entry=camlib.RampEntry(3),
+                **COMMON,
+            )
+            for name, high, low in (("upper", -1, -7), ("lower", -8, -13))
+        ]
+        ways = []
+        with Simulation(
+            stock=camlib.DexelStockSpec((-25, -15, -16), (25, 15, 0), 0.5),
+            tools=(tool,),
+            operations=halves,
+            revision="1",
+            initial_position_mm=(0, 0, 40),
+        ) as sim:
+            for update in sim.run_operations():
+                if isinstance(update, Update) and update.motion["operation"] == "lower":
+                    move = update.motion
+                    if move["kind"] == "plunge" and move["curve"]["start"][:2] != move["curve"]["end"][:2]:
+                        ways.append((move["curve"]["start"], move["curve"]["end"]))
+        self.assertTrue(ways)
+        self.assertLess(max(a[2] for a, _ in ways), -5)
+        self.assertLess(length(ways), 140)
+
+
+class WaterlineInARoundedSlotTest(unittest.TestCase):
+    def test_a_contact_that_jumps_past_steep_surface_does_not_end_the_levels(self):
+        # A slot whose foot is rounded at little more than the ball's radius. Level by level the contact goes from the wall right
+        # over to the floor's side of the rounding, under the slope limit: with the levels ended there, what lies
+        # between the two contacts was never met.
+        reach, radius, half, long, depth = 3, 3.6, 5, 20, 12
+        arc = [math.radians(5 * k) for k in range(19)]
+        across = [(half, 0)] + [
+            (half - radius + radius * math.cos(a), -depth + radius - radius * math.sin(a)) for a in arc
+        ]
+        side = [
+            ((x0, -long, z0), (x0, long, z0), (x1, long, z1), (x1, -long, z1))
+            for (x0, z0), (x1, z1) in zip(across, across[1:])
+        ]
+        flat = half - radius
+        slot = faces(
+            *side,
+            *(tuple((-x, y, z) for x, y, z in reversed(f)) for f in side),
+            ((-flat, -long, -depth), (flat, -long, -depth), (flat, long, -depth), (-flat, long, -depth)),
+        )
+        levels = camlib.Waterline(
+            "levels",
+            ball(reach),
+            slot,
+            floor_z_mm=-depth,
+            top_z_mm=-depth + 4.94,
+            bottom_z_mm=-depth + 0.14,
+            stepdown_mm=0.6,
+            slope_from_deg=45,
+            clearance_z_mm=30,
+            contain_by="center",
+            **COMMON,
+        )
+        cuts = cutting(run(levels, (-10, -long, -14), (10, long, 0), window((-4, -15, 4, 15)))[0])
+        # The most left standing on the rounding between 45 and 85 degrees, halfway along the slot.
+        centers = {(round(a[0], 4), round(a[2] + reach, 4)) for a, b in cuts if min(a[1], b[1]) < 0 < max(a[1], b[1])}
+        left = 0
+        for deg in range(46, 86):
+            x, z = (
+                half - radius + radius * math.sin(math.radians(deg)),
+                -depth + radius - radius * math.cos(math.radians(deg)),
+            )
+            left = max(left, min(math.hypot(x - a, z - c) for a, c in centers) - reach)
+        self.assertLess(left, 0.15)
+
+
 if __name__ == "__main__":
     unittest.main()

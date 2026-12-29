@@ -300,8 +300,15 @@ fn simplify_ring(
     }
     Ok((result, n - remaining, excess))
 }
-/// The contact (slope) angles, in radians from the tool axis, of the ball at
-/// a contour sample: least and greatest.
+/// Where the ball of a contour sample touches the part.
+struct SampleContact {
+    /// Least and greatest contact (slope) angle, in radians from the tool
+    /// axis.
+    angles: (f64, f64),
+    /// The nearest point of the part.
+    point: [f64; 3],
+}
+/// The contact of the ball at a contour sample.
 ///
 /// A waterline's tool is on its level, so its contact is the nearest point
 /// of the part to the ball's center there: 90 degrees against a vertical
@@ -309,10 +316,11 @@ fn simplify_ring(
 /// dropped onto the part at the sample's XY rests somewhere else: at a
 /// wall's foot it lands on the floor, and the wall would be classified
 /// flat.) A sample lies within `band` of the offset surface, not on it, so
-/// it is first moved onto the surface along the contact normal; the range
-/// then covers every contact within the tolerance of the nearest, which is
-/// more than one where the ball touches a wall and a floor at once.
-fn level_contact_angles(
+/// it is first moved onto the surface along the contact normal; the angles
+/// then cover every contact within the tolerance of the nearest, which is
+/// more than one where the ball touches a wall and a floor at once. `None`
+/// where nothing of the part is within reach of the level: as on the base.
+fn sample_contact(
     surface: &PreparedSurface,
     sample: [f64; 3],
     radius: f64,
@@ -320,15 +328,22 @@ fn level_contact_angles(
     tolerance: f64,
     work: &mut SurfaceWork,
     cancel: &impl CancelSignal,
-) -> Result<(f64, f64), String> {
+) -> Result<Option<SampleContact>, String> {
     let tie = 64. * tolerance;
     let mut center = sample;
-    let mut range = None;
+    let mut found = None;
     for _ in 0..8 {
         let Some(contact) = surface.level_contact(center, radius, tie, work, cancel)? else {
             break;
         };
-        range = Some(contact.cos_axis);
+        let [low, high] = contact.cos_axis;
+        found = Some(SampleContact {
+            angles: (
+                metallic::acos(high.clamp(-1., 1.)),
+                metallic::acos(low.clamp(-1., 1.)),
+            ),
+            point: std::array::from_fn(|k| center[k] - contact.distance_mm * contact.normal[k]),
+        });
         let off = radius - contact.distance_mm;
         let horizontal = metallic::hypot(contact.normal[0], contact.normal[1]);
         // On the surface, or resting on a flat (no horizontal move changes
@@ -348,12 +363,7 @@ fn level_contact_angles(
         }
         center = next;
     }
-    // Nothing of the part within reach of the level: as on the base.
-    let [low, high] = range.unwrap_or([1., 1.]);
-    Ok((
-        metallic::acos(high.clamp(-1., 1.)),
-        metallic::acos(low.clamp(-1., 1.)),
-    ))
+    Ok(found)
 }
 /// The quad tree's square (its side) and depth for a level's options: the
 /// finest cell is `span / 2^depth`, at most `(normal_error_mm - 2 guard) /
@@ -1140,6 +1150,10 @@ pub struct WaterlinePlan {
     op: WaterlineOperation,
     spec: StockSpec,
     surface: PreparedSurface,
+    /// Ball end mills: the part's highest point over a stock cell, to tell
+    /// stock from the part standing there (`at_size`), and its scratch.
+    part: Option<crate::flat::Index>,
+    part_scratch: std::cell::RefCell<(Vec<u32>, u32)>,
     /// The surface cut to a containment's window, for the levels' contours
     /// only (#669); everything else is proven on `surface`.
     contour_surface: Option<PreparedSurface>,
@@ -2516,10 +2530,22 @@ impl WaterlinePlan {
                 surface_facets: op.surface.triangles.len(),
             }),
         };
+        let part = match flat_target {
+            Some(_) => None,
+            None => Some(crate::flat::Index::new(
+                &op.surface,
+                op.bottom_z_mm,
+                radius,
+                cancel,
+            )?),
+        };
+        let part_scratch = (vec![0u32; part.as_ref().map_or(0, |p| p.len())], 0u32);
         Ok(Self {
             op,
             spec: spec.clone(),
             surface,
+            part,
+            part_scratch: std::cell::RefCell::new(part_scratch),
             contour_surface,
             radius,
             inflated,
@@ -2984,26 +3010,53 @@ impl WaterlinePlan {
                 let center_z = self.part_center(z);
                 let band = (self.inflated - self.protected).max(0.) + self.op.contour_error_mm;
                 let tolerance = self.op.tolerance_mm;
+                // The main level above, for the contacts that jump (below).
+                let gap = self.schedule[self.slot].ramp_from.map(|above| above - z);
                 // `scallop`: also the in-between level's own rule; without
                 // it, only what the slope and region limits allow.
                 let mut keep = |p: [f64; 2], scallop: bool| -> Result<bool, String> {
                     if slope.is_some() || scallop && keep_below.is_finite() {
-                        let (least, greatest) = level_contact_angles(
-                            surface,
-                            [p[0], p[1], center_z],
-                            inflated,
-                            band,
-                            tolerance,
-                            &mut slope_work,
-                            cancel,
-                        )?;
+                        let mut contact = |raised: f64, reach: f64| {
+                            sample_contact(
+                                surface,
+                                [p[0], p[1], center_z + raised],
+                                inflated,
+                                band + reach,
+                                tolerance,
+                                &mut slope_work,
+                                cancel,
+                            )
+                        };
+                        let here = contact(0., 0.)?;
+                        let (least, greatest) = here.as_ref().map_or((0., 0.), |c| c.angles);
                         if scallop && greatest.sin() >= keep_below {
                             return Ok(false);
                         }
-                        if let Some((lo, hi)) = slope
-                            && (greatest < lo - 1e-9 || least > hi + 1e-9)
-                        {
-                            return Ok(false);
+                        if let Some((lo, hi)) = slope {
+                            if least > hi + 1e-9 {
+                                return Ok(false);
+                            }
+                            if greatest < lo - 1e-9 {
+                                // Where the ball nearly fills a rounding, its
+                                // contact jumps from the wall over to the
+                                // floor's side of it between two levels, past
+                                // steep surface neither level touches. A
+                                // level whose contact is more than twice as
+                                // far from the last one's as passes on the
+                                // least steep slope cut lie apart is cut too.
+                                let (Some(gap), Some(here)) = (gap, here) else {
+                                    return Ok(false);
+                                };
+                                let Some(above) = contact(gap, gap / lo.tan())? else {
+                                    return Ok(false);
+                                };
+                                let [x, y, z] =
+                                    std::array::from_fn(|k| above.point[k] - here.point[k]);
+                                let apart = metallic::hypot(metallic::hypot(x, y), z);
+                                return Ok(above.angles.1 >= lo - 1e-9
+                                    && above.angles.0 <= hi + 1e-9
+                                    && apart > 2. * gap / lo.sin());
+                            }
                         }
                     }
                     Ok(true)
@@ -3224,11 +3277,13 @@ impl WaterlinePlan {
                 continue;
             }
             // No clear side entry anywhere on the loop: enter on a ramp
-            // along the loop itself (#46). The lowest height the stock under
-            // the ball at the loop start is clear at, at most the feed
+            // along the loop itself (#46). The lowest height the ball at the
+            // loop start stands clear of the stock at, at most the feed
             // height; the plunge there is in air and the ramp descends from
-            // it to the level.
-            let top = stock.top_under_disk([start[0], start[1]], self.radius);
+            // it to the level. A finished wall beside the loop is not stock:
+            // the plunge is proven clear of it. Counted as stock, every level
+            // of a deep wall ramps down from the wall's top again.
+            let top = self.clear_height(stock, [start[0], start[1]], z, cancel)?;
             let feed = self.op.settings().heights.feed;
             if top > feed + self.op.tolerance_mm {
                 return Err(format!(
@@ -4234,7 +4289,55 @@ impl WaterlinePlan {
         Ok(())
     }
 
-    /// Upper bound over the entire swept disk and every closed stock cell.
+    /// Whether the cell about `c` holds no stock above the part: its upper
+    /// bound is no higher than the part's highest point within the cell (its
+    /// circumscribed disk), the stock to leave and a tolerance on it.
+    fn at_size(&self, stock: &Stock, c: [f64; 2], upper: f64) -> bool {
+        let Some(part) = &self.part else {
+            return false;
+        };
+        let [wx, wy] = stock.cell_widths_mm();
+        let mut scratch = self.part_scratch.borrow_mut();
+        let (seen, stamp) = &mut *scratch;
+        let leave = self
+            .op
+            .stock_to_leave_mm
+            .min(self.op.axial_stock_to_leave_mm.unwrap_or(f64::INFINITY));
+        upper
+            <= part.max_height(c, c, 0.5 * wx.hypot(wy), seen, stamp) + leave + self.op.tolerance_mm
+    }
+
+    /// The lowest height, `z` or above, the ball's tip can plunge to at `p`
+    /// without touching stock: every cell its disk can touch taken at its
+    /// upper bound and its nearest point to the axis, but for the cells the
+    /// part itself fills (`at_size`).
+    fn clear_height(
+        &self,
+        stock: &Stock,
+        p: [f64; 2],
+        z: f64,
+        cancel: &impl CancelSignal,
+    ) -> Result<f64, String> {
+        let r = self.radius;
+        let widths = stock.cell_widths_mm();
+        let mut clear = z;
+        self.visit_ball_cells(stock, p, p, cancel, |center, heights, guard| {
+            let near: [f64; 2] =
+                std::array::from_fn(|k| ((center[k] - p[k]).abs() - widths[k] / 2.).max(0.));
+            let d = (near[0].hypot(near[1]) - guard).max(0.);
+            if d < r {
+                let tip = heights.upper_mm - (r - ((r - d) * (r + d)).sqrt()) + guard;
+                if tip > clear && !self.at_size(stock, center, heights.upper_mm) {
+                    clear = tip;
+                }
+            }
+        })?;
+        Ok(clear)
+    }
+
+    /// Upper bound over the entire swept disk and every closed stock cell,
+    /// but for the cells the part itself fills (`at_size`): a link along a
+    /// finished wall meets no stock there, and is proven clear of the wall.
     /// Projection on any unit axis gives a lower bound on the distance of
     /// two convex sets. Use the two grid axes and the segment normal; at
     /// the ends also enclose the cell in its circumdisk. In particular a
@@ -4267,7 +4370,10 @@ impl WaterlinePlan {
         let mut worst = 0f64;
         self.visit_ball_cells(stock, [a[0], a[1]], b, cancel, |center, height, guard| {
             if worst <= limit && height.upper_mm > a[2] + worst - guard {
-                worst = worst.max(link.cell_depth(center, half, height.upper_mm, guard, 5));
+                let depth = link.cell_depth(center, half, height.upper_mm, guard, 5);
+                if depth > worst && !self.at_size(stock, center, height.upper_mm) {
+                    worst = depth;
+                }
             }
         })?;
         Ok(worst)
@@ -5733,6 +5839,22 @@ mod entry_tests {
                 .unwrap(),
             0.
         );
+    }
+
+    #[test]
+    fn a_finished_wall_is_no_stock_to_come_down_through() {
+        // The wall's cells stand at Z6, as high as the part under them; the
+        // cell at (20.2, 8.2) stands as high over nothing of the part.
+        let cancel = AtomicBool::new(false);
+        let (plan, stock) = stock_with_wall_and_isolated_cell(6.);
+        let clear = |p| plan.clear_height(&stock, p, 3., &cancel).unwrap();
+        assert_eq!(clear([14., 8.2]), 3.);
+        let beside = clear([19., 8.2]);
+        assert!((5. ..6.).contains(&beside), "{beside}");
+        let along = plan
+            .stock_met(&stock, [14., 7.5, 3.], [14., 8.7], None, 1., &cancel)
+            .unwrap();
+        assert_eq!(along, 0.);
     }
 
     #[test]
