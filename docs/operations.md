@@ -4190,7 +4190,9 @@ own, up to eight pieces) and clear of it at the protected radius. Every
 cell is then proven whole: what lies inside its chords is within the
 contour error of the part, and what lies beyond them, past a copy moved out
 by the contour error, is clear of it at the full offset, so no island or
-hole is left out unless it lies within the contour error of a chord. A
+hole is left out unless it lies within the contour error of a chord or of
+the part itself (a slot wider than the ball by less than twice the safety
+margin and the contour error together is not entered). A
 cell that cannot be proven, at a sharp inside corner say, is split into
 quarters, and those again; where the contour turns out to cross one of its
 edges twice, that edge is halved for the cell beside it too. The rest of the

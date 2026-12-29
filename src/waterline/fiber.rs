@@ -369,6 +369,9 @@ impl Fiber<'_> {
             if ring.len() < 3 {
                 return Ok((Err(Refine::Cell), work));
             }
+            if self.scrap(&ring, size, &mut work, cancel)? {
+                continue;
+            }
             // Start at the lowest point (then leftmost), and list the loops
             // by their starts, as the grid boundary's trace does: where a
             // loop starts decides how slope limits split it and the order
@@ -845,6 +848,46 @@ impl Fiber<'_> {
             excess = excess.max(ua - self.radius).max(ub - self.radius);
         }
         Ok(excess)
+    }
+
+    /// Whether a hole of the contour, no wider than a cell of `size`, lies
+    /// wholly within the contour error of the part. A slot that near the
+    /// ball's own width is proven inside cell by cell, but for scraps where a
+    /// grid line happens to run along its middle: too short to ramp into, one
+    /// had the whole operation refused.
+    fn scrap(
+        &self,
+        ring: &[Point],
+        size: u32,
+        work: &mut SurfaceWork,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        let most = size as f64 * self.cell;
+        let wide = |k: usize| {
+            let (lo, hi) = ring
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                    (lo.min(p[k]), hi.max(p[k]))
+                });
+            hi - lo > most
+        };
+        let area: f64 = (0..ring.len())
+            .map(|i| cross2(ring[0], ring[i], ring[(i + 1) % ring.len()]))
+            .sum();
+        // The inside is on a chord's left, so a hole runs clockwise.
+        if area >= 0. || wide(0) || wide(1) {
+            return Ok(false);
+        }
+        let hole: Vec<Point> = ring.iter().rev().copied().collect();
+        let Some(triangles) = ear_clip(&hole) else {
+            return Ok(false);
+        };
+        for t in triangles {
+            if self.inside_proof(t, work, cancel, 0)?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Every point of the filled triangle is within the bound of the part:

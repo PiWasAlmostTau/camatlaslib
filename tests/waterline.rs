@@ -376,6 +376,45 @@ fn a_sharp_inside_corner_does_not_refine_the_whole_level() {
     }
 }
 #[test]
+fn a_slot_within_the_contour_error_leaves_no_scraps() {
+    // Two walls apart by a little more than the inflated ball: its centre
+    // stays within the contour error of them all along the slot, which is
+    // then not entered. Scraps of it, a few hundredths long where a grid line
+    // ran along its middle, had the whole operation refused: no ramp fits.
+    let cancel = AtomicBool::new(false);
+    for k in 0..60 {
+        let turn = 0.026 * f64::from(k);
+        let half = 0.505 + 0.006 + 0.00005 * f64::from(k);
+        let (sin, cos) = turn.sin_cos();
+        let at = |x: f64, y: f64| [12. + x * cos - y * sin, 8. + x * sin + y * cos, 8.];
+        let wall = |s: f64| {
+            let (a, b) = (at(-4., s * half), at(4., s * half));
+            let (c, d) = (at(4., s * 2.), at(-4., s * 2.));
+            [[a, b, c], [a, c, d]]
+        };
+        let mesh = SurfaceMesh {
+            version: 1,
+            units: "mm".into(),
+            surface_error_mm: 0.,
+            source: serde_json::Value::Null,
+            triangles: [wall(1.), wall(-1.)].concat().into(),
+        };
+        let surface = mesh.prepare(0., 1e-5, &cancel).unwrap();
+        let mut o = options(7., false);
+        o.radius_mm = 0.505;
+        o.protected_radius_mm = 0.50016;
+        let contour = prepare_contours(&surface, o, &cancel).unwrap();
+        assert!(!contour.loops.is_empty());
+        for ring in &contour.loops {
+            let x = ring.iter().map(|p| p[0]);
+            let y = ring.iter().map(|p| p[1]);
+            let wide = x.clone().fold(f64::MIN, f64::max) - x.fold(f64::MAX, f64::min);
+            let high = y.clone().fold(f64::MIN, f64::max) - y.fold(f64::MAX, f64::min);
+            assert!(wide.max(high) > 1., "{k}: a scrap {wide} x {high}");
+        }
+    }
+}
+#[test]
 fn reported_normal_excess_covers_every_emitted_point() {
     // Unsimplified, so the loop is the fiber trace itself: the reported
     // excess bounds how far out of the inflated radius each point is,
