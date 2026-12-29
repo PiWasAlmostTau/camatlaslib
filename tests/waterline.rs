@@ -1280,6 +1280,78 @@ fn stream_error(
     None
 }
 
+/// The stock as heights at points 0.1 mm apart, each cut exactly by the ball.
+/// The stock grid's own cells keep the height of whatever stands in them:
+/// beside a wall that is the wall, however the cell's other side was cut, so
+/// they can't tell whether a plunge there meets anything.
+struct Points {
+    count: [usize; 2],
+    low: [f64; 2],
+    height: Vec<f64>,
+}
+impl Points {
+    const APART: f64 = 0.1;
+    /// How far inside the ball's edge a point must lie to be judged: two
+    /// contours each wander up to `contour_error_mm` (0.01) from their wall.
+    const EDGE: f64 = 0.025;
+    fn new(stock: &camlib::stock::Stock) -> Self {
+        let spec = stock.spec();
+        let low = [spec.min_mm[0], spec.min_mm[1]];
+        let count: [usize; 2] =
+            std::array::from_fn(|k| ((spec.max_mm[k] - low[k]) / Self::APART) as usize);
+        let ([nx, ny], [wx, wy]) = (stock.dimensions(), stock.cell_widths_mm());
+        let mut height = Vec::with_capacity(count[0] * count[1]);
+        for j in 0..count[1] {
+            for i in 0..count[0] {
+                let x = ((i as f64 + 0.5) * Self::APART / wx) as usize;
+                let y = ((j as f64 + 0.5) * Self::APART / wy) as usize;
+                height.push(stock.cells()[y.min(ny - 1) * nx + x.min(nx - 1)].upper_mm);
+            }
+        }
+        Self { count, low, height }
+    }
+    /// Every point under a ball of radius `r` with its tip at `p`: its
+    /// height and how high the ball's face stands over it.
+    fn under(&mut self, p: [f64; 3], r: f64, mut visit: impl FnMut(&mut f64, f64)) {
+        let range = |k: usize| {
+            let index = |v: f64| ((v - self.low[k]) / Self::APART).max(0.) as usize;
+            index(p[k] - r)..(index(p[k] + r) + 1).min(self.count[k])
+        };
+        for j in range(1) {
+            for i in range(0) {
+                let x = self.low[0] + (i as f64 + 0.5) * Self::APART - p[0];
+                let y = self.low[1] + (j as f64 + 0.5) * Self::APART - p[1];
+                let d2 = x * x + y * y;
+                if d2 < r * r {
+                    visit(
+                        &mut self.height[j * self.count[0] + i],
+                        p[2] + r - (r * r - d2).sqrt(),
+                    );
+                }
+            }
+        }
+    }
+    fn cut(&mut self, a: [f64; 3], b: [f64; 3], r: f64) {
+        let length = (0..3).map(|k| (b[k] - a[k]).powi(2)).sum::<f64>().sqrt();
+        let steps = (length / 0.02).ceil().max(1.);
+        for i in 0..=steps as usize {
+            let p = std::array::from_fn(|k| a[k] + (b[k] - a[k]) * i as f64 / steps);
+            self.under(p, r, |height, face| *height = height.min(face));
+        }
+    }
+    /// The most stock the ball meets with its tip at `p`.
+    fn met(&mut self, p: [f64; 3], r: f64) -> f64 {
+        let mut worst = 0f64;
+        let edge = p[2] + r - (r * r - (r - Self::EDGE).powi(2)).sqrt();
+        self.under(p, r, |height, face| {
+            if face < edge {
+                worst = worst.max(*height - face);
+            }
+        });
+        worst
+    }
+}
+
 fn replay(
     m: &camlib::stream::StreamManifest,
     plan: &mut camlib::waterline::WaterlinePlan,
@@ -1302,6 +1374,7 @@ fn replay(
         stream_error: None,
     };
     let mut motions = vec![];
+    let mut points = Points::new(stock);
     while let Some(motion) = plan.next_motion_with_stock(stock, &cancel).unwrap() {
         motions.push(motion.clone());
         out.motions += 1;
@@ -1338,8 +1411,11 @@ fn replay(
                 out.worst_helix = out.worst_helix.max(worst);
             } else {
                 out.vertical_plunges += 1;
-                out.worst_vertical = out.worst_vertical.max(worst);
+                out.worst_vertical = out.worst_vertical.max(points.met(b, r));
             }
+        }
+        if motion.kind != MoveKind::Rapid {
+            points.cut(motion.curve.start(), motion.curve.end(), r);
         }
         let d = stock
             .preview_sweep(&tool, &motion, 1., m.sweep, &cancel)
@@ -2549,13 +2625,37 @@ fn slope_limited_walls_are_cut_wall_by_wall_and_linked() {
     assert!(replay.worst_vertical <= tolerance + 1e-6, "{}", replay.worst_vertical);
     let pieces = report.loops_completed;
     assert!(pieces >= 10, "{pieces} runs");
-    // The two walls still cut as linked stacks. Six links the centre-only
-    // estimate used to allow need a new entry with whole-cell stock bounds.
-    // Pin both outcomes so dropping the stock check or disabling linking is
-    // observable, even when the surface verification accepts both paths.
+    // The two walls are cut as linked stacks. Whole-cell stock bounds alone
+    // refused six links more: beside a wall a cell keeps the wall's height,
+    // though the level above has cut what stood next to it. No other link is
+    // refused for stock here; `test_finishing_gaps` has a boss in solid stock
+    // where they are.
     assert_eq!(report.ramp_links + replay.vertical_plunges, pieces);
-    assert_eq!((pieces, report.ramp_links, replay.vertical_plunges), (30, 18, 12));
-    assert!(report.links_refused_stock >= 6, "{} stock refusals", report.links_refused_stock);
+    assert_eq!((pieces, report.ramp_links, replay.vertical_plunges), (30, 24, 6));
+    assert_eq!(report.links_refused_stock, 0);
+}
+
+#[test]
+fn a_link_through_stock_that_may_stand_there_is_refused() {
+    use camlib::{stock::Stock, waterline::WaterlinePlan};
+    // The roof again, with stock that may stand 3 mm over its top beside the
+    // gable ends: nothing says the level itself cuts that deep there, so a
+    // link into it is not taken, and the level is entered from above.
+    let mut m = fixture();
+    let cancel = AtomicBool::new(false);
+    let (op, _, spec) = roof(&mut m);
+    let mut initial = m.initial_stock.take().unwrap();
+    for cell in initial.bounds.iter_mut().filter(|c| c.upper_mm == 0.) {
+        cell.upper_mm = 10.;
+    }
+    let mut stock = Stock::from_initial(spec.clone(), &initial).unwrap();
+    m.initial_stock = Some(initial);
+    let mut plan =
+        WaterlinePlan::prepare(op, &m.tools[0], &spec, m.initial_position_mm, 1, &cancel).unwrap();
+    let replay = replay(&m, &mut plan, &mut stock);
+    let report = plan.report();
+    assert!(replay.worst_vertical <= 1e-4, "{}", replay.worst_vertical);
+    assert!(report.links_refused_stock > 0);
 }
 
 #[test]

@@ -1498,13 +1498,38 @@ fn segments_cross(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
     let (d3, d4) = (cross(a, b, c), cross(a, b, d));
     (d1 > 0.) != (d2 > 0.) && (d3 > 0.) != (d4 > 0.)
 }
-/// Whether two closed contours' regions overlap: one contains a vertex of
-/// the other, or their edges cross.
+/// A point inside the ring, 0.01 mm in from the middle of its longest edge
+/// (None in a ring narrower than that there).
+fn just_inside(ring: &[[f64; 2]]) -> Option<[f64; 2]> {
+    let (a, b, length) = (ring.iter())
+        .zip(ring.iter().cycle().skip(1))
+        .map(|(a, b)| (a, b, metallic::hypot(b[0] - a[0], b[1] - a[1])))
+        .max_by(|x, y| x.2.total_cmp(&y.2))
+        .filter(|edge| edge.2 > 0.)?;
+    [0.01, -0.01]
+        .map(|off| {
+            [
+                0.5 * (a[0] + b[0]) - off * (b[1] - a[1]) / length,
+                0.5 * (a[1] + b[1]) + off * (b[0] - a[0]) / length,
+            ]
+        })
+        .into_iter()
+        .find(|p| point_in_ring(*p, ring))
+}
+/// Whether two closed contours' regions overlap: one contains a vertex or a
+/// point just inside the other, or their edges cross. (The contours of a
+/// straight wall are one and the same at every level: their vertices lie on
+/// each other's edges, which counts as inside on some sides only, and no
+/// edges cross.)
 fn rings_overlap(a: &[[f64; 2]], ba: &[f64; 4], b: &[[f64; 2]], bb: &[f64; 4]) -> bool {
     if ba[0] > bb[2] || bb[0] > ba[2] || ba[1] > bb[3] || bb[1] > ba[3] {
         return false;
     }
-    if point_in_ring(a[0], b) || point_in_ring(b[0], a) {
+    if point_in_ring(a[0], b)
+        || point_in_ring(b[0], a)
+        || just_inside(a).is_some_and(|p| point_in_ring(p, b))
+        || just_inside(b).is_some_and(|p| point_in_ring(p, a))
+    {
         return true;
     }
     a.iter()
@@ -4376,7 +4401,7 @@ impl WaterlinePlan {
     /// from the point `x` and meet no stock there: stock up to `upper`, or
     /// only up to what the passes `cut` left of it. Where such a pass runs no
     /// further from `x` than the axis does (within `slack`, what two contours
-    /// wander from the wall by), the ball at that pass's height has already
+    /// wander from the wall by, at most a fiftieth of the radius), the ball at that pass's height has already
     /// been over `x`. The second value: whether a pass has been there.
     fn clear_tip(
         &self,
@@ -4387,7 +4412,7 @@ impl WaterlinePlan {
     ) -> (f64, bool) {
         let r = self.radius;
         let face = |d: f64| r - ((r - d) * (r + d)).max(0.).sqrt();
-        let slack = 2. * self.op.contour_error_mm + self.op.tolerance_mm;
+        let slack = (2. * self.op.contour_error_mm + self.op.tolerance_mm).min(r / 50.);
         let mut tip = upper - face(d);
         let mut met = false;
         for (strokes, z) in cut {
@@ -4483,8 +4508,10 @@ impl WaterlinePlan {
         let half = stock.cell_widths_mm().map(|w| w / 2.);
         let mut clear = z;
         for e in edges {
-            let steps = (stroke_length(e) / (r / 4.)).ceil().max(1.) as usize;
-            for k in 0..steps {
+            let (middle, length) = (crate::profiles::stroke_point(e, 0.5), stroke_length(e));
+            let cut = self.passes_over(middle, half.map(|h| h + length / 2.), cut);
+            let steps = (length / (r / 4.)).ceil().max(1.) as usize;
+            for k in 0..=steps {
                 let p = crate::profiles::stroke_point(e, k as f64 / steps as f64);
                 self.visit_ball_cells(stock, p, p, cancel, |center, heights, guard| {
                     let near: [f64; 2] =
@@ -4497,7 +4524,7 @@ impl WaterlinePlan {
                     if tip <= clear {
                         return;
                     }
-                    let met = self.cell_met(center, half, heights.upper_mm, cut, |x| {
+                    let met = self.cell_met(center, half, heights.upper_mm, &cut, |x| {
                         Some(((x[0] - p[0]).hypot(x[1] - p[1]), clear))
                     });
                     clear = met.map_or(tip, |met| tip.min(clear + met));
@@ -6041,6 +6068,23 @@ mod entry_tests {
             "{}",
             clear(17.2, &above(17.4))
         );
+    }
+
+    #[test]
+    fn the_same_contour_at_two_levels_is_one_stack() {
+        let square = [[3., 3.], [-3., 3.], [-3., -3.], [3., -3.]];
+        for turn in 0..4 {
+            let mut ring = square.to_vec();
+            ring.rotate_left(turn);
+            let around = ring_box(&ring);
+            assert!(rings_overlap(&ring, &around, &square, &ring_box(&square)));
+            // Beside it, sharing an edge: another island.
+            let beside: Vec<_> = ring.iter().map(|p| [p[0] + 6., p[1]]).collect();
+            assert!(
+                !rings_overlap(&beside, &ring_box(&beside), &square, &around),
+                "{turn}"
+            );
+        }
     }
 
     #[test]

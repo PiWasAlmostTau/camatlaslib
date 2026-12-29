@@ -65,6 +65,7 @@ the next six on `fix/finishing-gaps`, the rest on `fix/scallop-links`:
 | a ramp into a bent pass is reached straight across the bend, through an avoid area or standing stock | along the pass |
 | `steep_and_shallow` offers rows or a spiral for the shallow part | also `shallow="scallop"` |
 | `Waterline` ramps down from the top of the stock again at every level it can't step down to, though the levels above have cut most of the way: the stock's cells beside a wall keep the wall's height | what those passes have cut counts as gone, for the height a ramp starts at, all along the loop, and for what a link may meet |
+| `Waterline` lifts and enters anew at every level of a straight wall, depending on where its contour starts: the same contour at two levels is not seen as one stack | a point just inside the contour is asked too |
 | `Waterline` with `slope_from_deg` ends a level early in a rounding the ball nearly fills: the contact jumps past steep surface | the level after such a jump over a rounding is cut too |
 
 ## Known and not fixed yet

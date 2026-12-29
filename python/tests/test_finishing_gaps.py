@@ -325,8 +325,7 @@ class RampOntoABentPassTest(unittest.TestCase):
 
 class WaterlineRoundABossTest(unittest.TestCase):
     def test_a_level_is_entered_from_what_the_level_above_has_cut(self):
-        # Round a boss in a solid block no level is linked to the next: beyond the last loop stock stands at the block's
-        # top. Each one is entered on a ramp, but only down from the level above, which has been round there already.
+        # Round a boss in a solid block every level was entered on its own, down from the block's top.
         def ring(x, y, z):
             return ((-x, -y, z), (x, -y, z), (x, y, z), (-x, y, z))
 
@@ -348,7 +347,10 @@ class WaterlineRoundABossTest(unittest.TestCase):
             entry=camlib.RampEntry(3),
             **COMMON,
         )
-        moves = run(levels, (-14, -13, -15), (14, 13, 0))[0]
+        moves, report, _ = run(levels, (-14, -13, -15), (14, 13, 0))
+        # Its straight walls have one contour at every level: one stack, entered once and linked from then on.
+        self.assertEqual(sum(m["kind"] == "retract" for m in moves), 1)
+        self.assertEqual(report["ramp_links"], 4)
         ways = [(m["curve"]["start"], m["curve"]["end"]) for m in moves if m["kind"] == "plunge"]
         ways = [(a, b) for a, b in ways if a[:2] != b[:2]]
         # From the block's top once, 6 mm at 3 degrees, and then about a level's step each time.
