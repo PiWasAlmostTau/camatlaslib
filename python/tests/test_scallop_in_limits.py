@@ -93,6 +93,37 @@ class ScallopInLimitsTest(unittest.TestCase):
         self.assertGreater(len(cutting(moves)), 20)
 
 
+class ScallopClimbsOnSlopesTest(unittest.TestCase):
+    """A ball bites uphill of its axis on a slope and beside it on a wall, whichever way the rings go on from there."""
+
+    def turning(self, moves, low, high):
+        """Twice the area the cuts between two heights sweep about the origin, counter-clockwise."""
+        return sum(a[0] * b[1] - b[0] * a[1] for a, b in cutting(moves) if low <= a[2] <= high and low <= b[2] <= high)
+
+    def dish(self, up):
+        # A square frustum: a floor 16 wide, slopes of 30 degrees 8 wide round it, up to a pocket's edge or down from a
+        # flat top.
+        height = up * 8 * math.tan(math.radians(30))
+        square = ((-1, -1), (1, -1), (1, 1), (-1, 1))
+        inner, outer = ([(r * x, r * y, z) for x, y in square] for r, z in ((8, 0), (16, height)))
+        return faces(inner, *((outer[k], outer[(k + 1) % 4], inner[(k + 1) % 4], inner[k]) for k in range(4)))
+
+    def test_rings_down_a_pockets_walls_turn_the_other_way_than_on_its_floor(self):
+        for sense, sign in (("climb", 1), ("conventional", -1)):
+            rings = camlib.Scallop("rings", ball(3), self.dish(1), -2, 1, 30, cutting_sense=sense, **RAMPED)
+            moves = run(rings, (-16, -16, -2), (16, 16, 6))[0]
+            # The wall is on the right of a climb cut, so counter-clockwise; on the floor what is left to cut is, inside.
+            self.assertGreater(sign * self.turning(moves, 0.6, 4), 1000)
+            self.assertLess(sign * self.turning(moves, -0.1, 0.01), -300)
+            self.assertLessEqual(lifts(moves), 3)
+
+    def test_rings_up_a_hill_all_turn_one_way(self):
+        rings = camlib.Scallop("rings", ball(3), self.dish(-1), -7, 1, 30, **RAMPED)
+        moves = run(rings, (-16, -16, -7), (16, 16, 1))[0]
+        self.assertLess(self.turning(moves, -4, -0.6), -1000)
+        self.assertLess(self.turning(moves, -0.1, 0.01), -300)
+
+
 class ScallopUpASteepWallTest(unittest.TestCase):
     def left_in_a_trough(self, facet_deg, stepover, error):
         """The most a ball of radius 5.5 leaves in a trough of radius 7 between upright walls, meshed in facets."""

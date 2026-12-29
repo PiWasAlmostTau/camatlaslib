@@ -2641,6 +2641,26 @@ pub(crate) fn passes(
                     out.push(fit);
                 }
             }
+            // Between two contacts out of reach the ball may well reach the
+            // pass: a ring round a pocket's walls has its corners there and
+            // no other vertex. Looked for along the chord, every half radius.
+            let lost = |out: &[([f64; 2], Fit)], i: usize| out[i].1 == Fit::Unreachable;
+            if (1..out.len()).any(|i| lost(&out, i - 1) && lost(&out, i)) {
+                let (few, first) = (std::mem::take(&mut contacts), std::mem::take(&mut out));
+                for i in 0..few.len() {
+                    if i > 0 && lost(&first, i - 1) && lost(&first, i) {
+                        let (a, b) = (few[i - 1], few[i]);
+                        let n = (2. * norm(sub(b.0, a.0)) / contact_radius).ceil().max(1.);
+                        for j in 1..n as usize {
+                            let q = lerp(a.0, b.0, j as f64 / n);
+                            contacts.push((q, a.1));
+                            out.push(solver.solve(q, *level, &mut near, &mut w, &stop)?);
+                        }
+                    }
+                    contacts.push(few[i]);
+                    out.push(first[i]);
+                }
+            }
             let (cut, bridged) = solver.trim(&contacts, &out, *level, &mut near, &mut w, &stop)?;
             Ok((out, cut, bridged, w))
         },
@@ -3339,16 +3359,24 @@ fn link(
         }
     }
     // With a cutting sense (`sense`: the seed's field, and whether the cut
-    // is conventional) each pass is turned so that the surface still to be
-    // cut (farther from the seed) lies on the cutter's right for a climb
-    // cut with a clockwise spindle, on its left for a conventional one.
-    // Which side that is, is read from the field either side of the pass's
-    // contact with the part: at up to sixteen of its segments, where the
-    // ball touches the part with its centre at the segment's middle, a
-    // quarter stepover to the right and to the left of the pass in plan. A
-    // pass the field does not decide (none of those points is on the drive
-    // surface, or a fill pass along a ridge, as far from the seed on one
-    // side as on the other) is left as it came.
+    // is conventional) each pass is turned so that the ball bites on its
+    // right, for a climb cut with a clockwise spindle, or on its left for a
+    // conventional one.
+    //
+    // It bites from its contact with the part towards the surface still to be
+    // cut (farther from the seed), as far as the skin left on the part
+    // reaches up its side: about the middle of that. On a floor this is on
+    // the side still to be cut. On a slope the contact itself is on the
+    // ball's uphill side, by more than half the bite from a slope of some
+    // nine degrees: rings that go down a pocket's walls run the other way
+    // round than rings inward on its floor. Against a wall the ball bites on
+    // the wall's side.
+    //
+    // Read at even steps along the pass, a stretch for each: the longer part
+    // of the pass decides, as a pass runs one way. The side still to be cut
+    // is read from the field a quarter stepover to the right and left of the
+    // contact in plan, and does not count where that does not say (off the
+    // drive surface, or on a ridge, as far from the seed on either side).
     if let Some((field, conventional)) = sense {
         let value = |q: [f64; 2]| -> Option<f64> {
             drive
@@ -3358,31 +3386,63 @@ fn link(
                 .max_by(|a, b| a.1[2].total_cmp(&b.1[2]))
                 .map(|(t, point)| field.at(t, point))
         };
+        let (rise, reach) = metallic::sincos(0.5 * metallic::acos(1. - BITE_SKIN));
         for (_, p) in rings.iter_mut() {
-            let step = (p.len() / 16).max(1);
-            let (mut sum, mut scale) = (0f64, 0f64);
-            for w in p.windows(2).step_by(step) {
-                if cancel.is_cancelled() {
-                    return Err("geodesic planning cancelled".into());
+            let lengths: Vec<f64> = p
+                .windows(2)
+                .map(|w| metallic::hypot(w[1][0] - w[0][0], w[1][1] - w[0][1]))
+                .collect();
+            let step = lengths.iter().sum::<f64>() / 32.;
+            let (mut on_right, mut on_left, mut next) = (0usize, 0usize, 0.5 * step);
+            let mut run = 0.;
+            for (w, &l) in p.windows(2).zip(&lengths) {
+                while step > 0. && l > 0. && next < run + l {
+                    if cancel.is_cancelled() {
+                        return Err("geodesic planning cancelled".into());
+                    }
+                    let t = (next - run) / l;
+                    next += step;
+                    let d = [(w[1][0] - w[0][0]) / l, (w[1][1] - w[0][1]) / l];
+                    let m = [w[0][0] + t * l * d[0], w[0][1] + t * l * d[1]];
+                    let right = [d[1], -d[0]];
+                    let at = |k: f64| [m[0] + k * right[0], m[1] + k * right[1]];
+                    let here = surface.contact(m, r, work, cancel)?;
+                    let touch = here.contact_xy(m);
+                    // The steepest it stands on, or against: where it rises
+                    // a hair to either side.
+                    let mut n = here.contact_normal(m, r);
+                    for k in [-1., 1.] {
+                        let q = at(0.1 * k * stepover);
+                        let c = surface.contact(q, r, work, cancel)?;
+                        let beside = c.contact_normal(q, r);
+                        if c.center_z > here.center_z && beside[2] < n[2] {
+                            n = beside;
+                        }
+                    }
+                    let beside = |k: f64| {
+                        value([
+                            touch[0] + 0.25 * k * stepover * right[0],
+                            touch[1] + 0.25 * k * stepover * right[1],
+                        ])
+                    };
+                    let uncut = match (beside(1.), beside(-1.)) {
+                        (Some(a), Some(b)) if a != b => (a - b).signum(),
+                        _ => 0.,
+                    };
+                    let across = n[0] * right[0] + n[1] * right[1];
+                    // Along the surface towards the side still to be cut, how
+                    // much of it is to the right.
+                    let along = (1. - across * across).max(0.).sqrt();
+                    let bite = -across * reach + uncut * along * rise;
+                    if bite > 0. {
+                        on_right += 1;
+                    } else if bite < 0. {
+                        on_left += 1;
+                    }
                 }
-                let d = [w[1][0] - w[0][0], w[1][1] - w[0][1]];
-                let l = metallic::hypot(d[0], d[1]);
-                if l <= 0. {
-                    continue;
-                }
-                let m = [0.5 * (w[0][0] + w[1][0]), 0.5 * (w[0][1] + w[1][1])];
-                let touch = surface.contact(m, r, work, cancel)?.contact_xy(m);
-                let off = [0.25 * stepover * d[1] / l, -0.25 * stepover * d[0] / l];
-                if let (Some(right), Some(left)) = (
-                    value([touch[0] + off[0], touch[1] + off[1]]),
-                    value([touch[0] - off[0], touch[1] - off[1]]),
-                ) {
-                    sum += right - left;
-                    scale += (right - left).abs();
-                }
+                run += l;
             }
-            // Decided when the sides differ one way over most of it.
-            if sum.abs() > 0.5 * scale && scale > 0. && (sum > 0.) == conventional {
+            if on_right != on_left && (on_right > on_left) == conventional {
                 p.reverse();
             }
         }
@@ -3979,6 +4039,11 @@ fn smooth(path: &[[f64; 2]], tol: f64) -> Vec<[f64; 2]> {
     }
     q
 }
+
+/// How thick a skin a ball is taken to cut when it finishes, in shares of its
+/// radius: which side of it bites follows from this (`link`). The planner does
+/// not know what the operations before left; this is 0.25 mm for a 10 mm ball.
+const BITE_SKIN: f64 = 0.05;
 
 /// How a pass vertex's cutter position landed.
 #[derive(Clone, Copy, Debug, PartialEq)]
