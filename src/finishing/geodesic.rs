@@ -3991,8 +3991,8 @@ enum Fit {
     /// sides of a concave edge or crease.
     Off(f64),
     /// The ball cannot touch the intended contact there (the drop lifts it
-    /// above by more than the surface error: a crease narrower than the
-    /// ball, a wall top) or it lands off the drive surface.
+    /// off the contact by more than the surface error: a crease narrower than
+    /// the ball, a wall top) or it lands off the drive surface.
     Unreachable,
 }
 
@@ -4040,23 +4040,38 @@ impl Solver<'_> {
         stop: &impl CancelSignal,
     ) -> Result<([f64; 2], Fit), String> {
         let r = self.r;
-        let xy = [cc[0] + r * n[0], cc[1] + r * n[1]];
-        let c = self.surface.contact_near(xy, r, *near, w, stop)?;
-        *near = c.facet().or(*near);
-        let d2 = (xy[0] - cc[0]).powi(2) + (xy[1] - cc[1]).powi(2);
-        let touching = cc[2] + (r * r - d2).max(0.).sqrt();
-        if c.on_base() || c.center_z > touching + self.tol {
+        let mut found = None;
+        // Up a steep wall the ball where the facet's normal puts it may
+        // stand a hair inside the next facet, and rests on the wall's top:
+        // then once more the mesh's error farther from the contact.
+        for out in [0., self.tol] {
+            let xy = [cc[0] + (r + out) * n[0], cc[1] + (r + out) * n[1]];
+            let c = self.surface.contact_near(xy, r, *near, w, stop)?;
+            *near = c.facet().or(*near);
+            let d2 = (xy[0] - cc[0]).powi(2) + (xy[1] - cc[1]).powi(2);
+            let touching = cc[2] + (r * r - d2).max(0.).sqrt();
+            // How far the resting ball stays off the contact, square to the
+            // surface: up a steep wall the ball rises by far more than that
+            // (a ball in a rounding only a little larger than itself rests on
+            // the facets' ends, the sagitta off their middles).
+            let off = (d2 + (c.center_z - cc[2]).powi(2)).sqrt() - r;
+            if !c.on_base() && (c.center_z <= touching || off <= self.tol + 1e-9) {
+                found = Some((xy, c));
+                break;
+            }
             if trace::on() {
                 trace::line(|| {
                     format!(
-                        "unreach A cc={cc:?} n={n:?} base={} cz={} touching={touching}",
+                        "unreach A cc={cc:?} n={n:?} out={out} base={} cz={} touching={touching}",
                         c.on_base(),
                         c.center_z
                     )
                 });
             }
-            return Ok((xy, Fit::Unreachable));
         }
+        let Some((xy, c)) = found else {
+            return Ok(([cc[0] + r * n[0], cc[1] + r * n[1]], Fit::Unreachable));
+        };
         let nn = c.contact_normal(xy, r);
         let p = [xy[0] - r * nn[0], xy[1] - r * nn[1], c.center_z - r * nn[2]];
         let Some((g, _)) = self.drive.locate(p, self.tol) else {

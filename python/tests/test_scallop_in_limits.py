@@ -93,6 +93,33 @@ class ScallopInLimitsTest(unittest.TestCase):
         self.assertGreater(len(cutting(moves)), 20)
 
 
+class ScallopUpASteepWallTest(unittest.TestCase):
+    def left_in_a_trough(self, facet_deg, stepover, error):
+        """The most a ball of radius 5.5 leaves in a trough of radius 7 between upright walls, meshed in facets."""
+        turns = [math.radians(facet_deg * k) for k in range(round(90 / facet_deg) + 1)]
+        half = [(7 * math.sin(t), 7 - 7 * math.cos(t)) for t in turns] + [(7, 10), (14, 10)]
+        profile = [(-x, z) for x, z in half[:0:-1]] + half
+        trough = faces(
+            *(((x, 0, z), (u, 0, w), (u, 30, w), (x, 30, z)) for (x, z), (u, w) in zip(profile, profile[1:]))
+        )
+        part = camlib.SurfaceMesh(trough.triangles, error)
+        rings = camlib.Scallop("rings", ball(5.5), part, -1, stepover, 30, contain_by="center", **RAMPED)
+        moves = run(rings, (-14, 0, -1), (14, 30, 11), window((-3, 4, 3, 26)))[0]
+        slopes = np.radians(range(-80, 81, 4))
+        points = [(7 * math.sin(a), y, 7 - 7 * math.cos(a)) for a in slopes for y in range(6, 25, 3)]
+        return left_over(cutting(moves), 5.5, np.array(points)).max()
+
+    def test_a_ball_on_the_ends_of_facets_reaches_the_pass_between_them(self):
+        # Facets of 5 degrees stand 0.007 mm in front of the round they are for. Near the walls that lifts the ball by
+        # more than the mesh's 0.01 mm: rings there were dropped as out of reach, and 0.38 mm was left.
+        self.assertLess(self.left_in_a_trough(5, 0.6, 0.01), 0.07)
+
+    def test_a_ball_a_hair_inside_the_wall_does_not_lose_the_pass(self):
+        # On a facet's slope the ball stands 0.03 mm inside the wall above it, and rests on the wall's top. Rings that
+        # began or ended there were cut off at one side: 0.2 mm was left.
+        self.assertLess(self.left_in_a_trough(7.5, 1, 0.019), 0.08)
+
+
 class SteepAndShallowScallopTest(unittest.TestCase):
     def test_a_dome_is_cut_all_over_with_few_lifts(self):
         # A dome of radius 15 on a round floor: contours from 40 degrees down, rings to 50 and on the floor.
