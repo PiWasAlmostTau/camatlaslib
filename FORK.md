@@ -81,7 +81,7 @@ the next on `fix/thin-faces`, the next on `fix/waterline-speed`, the next on `fi
 | `Waterline` spaces its levels as for a flat wall in a rounding the ball nearly fills: ridges many times as high as asked | an in-between level there, where the ridge is too high |
 | `Scallop` and the other patterns start a ramp above the highest stock under a flat disc of the ball's radius: beside a wall, a radius too high; where the pass climbs further on, as high as it climbs | a ramp starts as far above the pass as stock stands over it, by the cutter's own shape |
 | Rest roughing in a tilted setup cuts a slope again that is finished: a face oblique to the solid stock's grid is bounded up to a cell's height over itself, and all of it counts as stock | an estimate of the surface goes with the bounds, and decides what is worth a cut; the bounds alone still prove each move |
-| `Scallop` rings along the edge of the allowed area come apart into scraps with a lift each, though they are inside it: a sample was kept only with half a sample's step to spare | where there is less, the way itself is checked |
+| `Scallop` rings along the edge of the allowed area come apart into scraps with a lift each, though they are inside it: a sample was kept only with half a sample's step to spare | where there is less, the way itself is checked; the short pieces of a pass that wavers across a zigzag edge are still left out |
 | `Scallop` cuts closing passes under a millimetre on their own, hundredths beside a ring, where the nearest way to them crosses a corner | other places on the rings are tried, and one that near is joined directly |
 
 ## Known and not fixed yet
