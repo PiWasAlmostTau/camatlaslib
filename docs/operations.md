@@ -1103,9 +1103,18 @@ the notch between them is sharp, reported as a `seam_closing` of half that.
     or an endpoint check. A level arc has the same half turn: just before
     any pose the cutter was behind it along the arc, so everything behind is
     already cut. It is used where the wider query does not settle, which in
-    solid material it never does for an arc. An unproven straight stroke is
-    halved so that only the stretch without a proof becomes entry motion; an
-    arc becomes entry motion as a whole.
+    solid material it never does for an arc. Where such strokes that take
+    more than half the cutter's width run on for longer than the cutter's
+    radius (a neck between two rooms), the cutter first ramps down along
+    them, back and forth at no more than the entry's angle
+    (`confined_ramps`, `confined_ramp_mm`), going down by no more at a time
+    than takes what a pass of the declared width takes at the layer's depth.
+    A shorter slot is cut at the layer's depth. So is, with a `RampEntry`,
+    one shorter than its `min_length_mm` (or with none set), or no deeper
+    than one leg at its angle goes down along it. Neither the engagement
+    limit nor `max_corner_engagement_deg` holds on such a ramp. An unproven
+    straight stroke is halved so that only the stretch without a proof
+    becomes entry motion; an arc becomes entry motion as a whole.
     This needs an entry that allows a helix or a ramp. With
     `StockEdgeEntry(helix=None)` a pass that has cut something ends before
     the stroke (`pass_ends_unproven`), and what is left is cut from another

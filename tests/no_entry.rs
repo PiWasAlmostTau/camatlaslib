@@ -253,7 +253,7 @@ fn no_material_and_an_opened_start_are_not_refused() {
     // An earlier operation opens a start: a plain pocket (it plunges) takes
     // the first 8 mm of the slot to the floor. The adaptive pocket then
     // enters there, through stock proven cut, and clears the rest: no helix,
-    // no ramp, and no straight descent into standing stock.
+    // no ramp entry, and no straight descent into standing stock.
     let start: Rect = [[3., 9.5], [11., 14.5]];
     let mut opener = adaptive(&m).pocket;
     opener.id = "opener".into();
@@ -273,25 +273,33 @@ fn no_material_and_an_opened_start_are_not_refused() {
         &cancel,
     )
     .unwrap();
-    let mut cuts = 0;
+    let (mut cuts, mut ramped) = (0, 0);
     while let Some(motion) = plan.next_motion_with_stock(&stock, &cancel).unwrap() {
         let (a, b) = (motion.curve.start(), motion.curve.end());
         assert!(!matches!(motion.curve, Curve::Helix { .. }), "{motion:?}");
         if b[2] < a[2] {
-            // Every descent is straight down, onto a floor already cut:
-            // nothing certain stands above its end under the tool centre.
-            assert_eq!([a[0], a[1]], [b[0], b[1]], "{motion:?}");
-            let under = stock
-                .cells()
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| {
-                    let p = stock.cell_center(*i).unwrap();
-                    (p[0] - b[0]).hypot(p[1] - b[1]) < 1.
-                })
-                .map(|(_, cell)| cell.lower_mm)
-                .fold(f64::NEG_INFINITY, f64::max);
-            assert!(under <= b[2] + 1e-4, "descent into stock: {motion:?}");
+            let along = (b[0] - a[0]).hypot(b[1] - a[1]);
+            if along > 0. {
+                // The slot is ramped down along from there, no steeper than
+                // the entry's helix, rather than cut at once at its depth.
+                assert_eq!(motion.kind, MoveKind::Lead, "{motion:?}");
+                assert!(a[2] - b[2] <= along * 3f64.to_radians().tan(), "{motion:?}");
+                ramped += 1;
+            } else {
+                // Every other descent is straight down, onto a floor already
+                // cut: nothing certain stands above its end under the centre.
+                let under = stock
+                    .cells()
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| {
+                        let p = stock.cell_center(*i).unwrap();
+                        (p[0] - b[0]).hypot(p[1] - b[1]) < 1.
+                    })
+                    .map(|(_, cell)| cell.lower_mm)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                assert!(under <= b[2] + 1e-4, "descent into stock: {motion:?}");
+            }
         }
         cuts += usize::from(motion.kind == MoveKind::Cut);
         let delta = stock
@@ -301,7 +309,7 @@ fn no_material_and_an_opened_start_are_not_refused() {
     }
     plan.finish_report(&cancel).unwrap();
     let report = serde_json::to_value(plan.report()).unwrap();
-    assert!(cuts > 0);
+    assert!(cuts > 0 && ramped > 0);
     assert_eq!(report["helical_entries"], 0);
     assert!(report["stock_edge_entries"].as_u64().unwrap() >= 1);
     assert!(cut_to(&stock, slot, FLOOR));
@@ -362,7 +370,10 @@ fn an_area_no_entry_reaches_is_refused_and_a_channel_off_a_pocket_is_cut_or_coun
                 [23., 11., 0.],
             ],
         );
-        (run(&m, Operation::AdaptivePocket(op)), [[x0, 11.], [x1, 20.]])
+        (
+            run(&m, Operation::AdaptivePocket(op)),
+            [[x0, 11.], [x1, 20.]],
+        )
     };
     // 5 mm wide: cut to the floor, up to the radius its closed end keeps.
     let (seen, channel) = with_channel(5.);
@@ -502,7 +513,10 @@ fn no_pocket_strategy_plans_nothing_in_a_slot_the_cutter_fits() {
     // a ramp.
     for entry in [None, helix()] {
         let error = outcome(&format!("adaptive EngagementFront 5 mm {entry:?}")).unwrap();
-        assert!(error.contains("no entry into the enclosed material"), "{error}");
+        assert!(
+            error.contains("no entry into the enclosed material"),
+            "{error}"
+        );
     }
     assert_eq!(
         outcome(&format!("adaptive EngagementFront 5 mm {:?}", ramp(4.))),
@@ -523,7 +537,10 @@ fn no_pocket_strategy_plans_nothing_in_a_slot_the_cutter_fits() {
     assert!(error.contains("it needs 0.188 mm on each side"), "{error}");
     assert!(inside(named_point(&error), slot_rect(4.2)), "{error}");
     assert_eq!(
-        outcome(&format!("pocket rest=None 4.2 mm {:?}", None::<PocketEntry>)),
+        outcome(&format!(
+            "pocket rest=None 4.2 mm {:?}",
+            None::<PocketEntry>
+        )),
         None
     );
     // A helix radius that does not fit is refused before any motion, naming
@@ -630,9 +647,10 @@ fn roughing_from(
     entry: serde_json::Value,
     width: f64,
 ) -> StreamManifest {
-    let mut v: serde_json::Value =
-        serde_json::from_str(include_str!("../fixtures/operations/roughing-adaptive.json"))
-            .unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(include_str!(
+        "../fixtures/operations/roughing-adaptive.json"
+    ))
+    .unwrap();
     // A plate as large as the 32 x 28 x 10 mm stock, flat on top, with one
     // enclosed slot 12 mm long down to Z6.
     let (y0, y1) = (14. - width / 2., 14. + width / 2.);
@@ -736,7 +754,9 @@ fn roughing_refuses_an_enclosed_slot_no_entry_fits() {
         NARROW,
     );
     let seen = run(&m, m.operations[0].clone());
-    let error = seen.error.expect("no stock-edge entry into an enclosed slot");
+    let error = seen
+        .error
+        .expect("no stock-edge entry into an enclosed slot");
     assert!(error.contains("entry"), "{error}");
     assert!(seen.motions.is_empty());
     // With a ramp it plans and the slot is cut.
@@ -760,7 +780,11 @@ fn roughing_refuses_an_enclosed_slot_no_entry_fits() {
     let m = roughing_from(1.5, front(), stock_edge_or_helix(), NARROW);
     let seen = run(&m, m.operations[0].clone());
     assert_eq!(seen.error, None);
-    assert!(seen.motions.iter().any(|motion| motion.kind == MoveKind::Cut));
+    assert!(
+        seen.motions
+            .iter()
+            .any(|motion| motion.kind == MoveKind::Cut)
+    );
     assert!(untouched(&seen.stock, slot(NARROW)));
     // The strip and the slot, two layers each (#26): the slot's list it.
     let layers = seen.report["layers"].as_array().unwrap();
@@ -798,7 +822,12 @@ fn roughing_refuses_an_enclosed_slot_no_entry_fits() {
             .as_f64()
             .unwrap();
         assert!(left > 18., "{left}: {layer}");
-        assert!(layer["clearing"]["geometric_residual_area_mm2"].as_f64().unwrap() >= left);
+        assert!(
+            layer["clearing"]["geometric_residual_area_mm2"]
+                .as_f64()
+                .unwrap()
+                >= left
+        );
     }
     // A slot 2.3 mm wide leaves the cutter (1.1 mm with the allowance)
     // 0.05 mm a side, less than the engagement front plans in. With a ramp
@@ -882,8 +911,7 @@ fn roughing_lists_an_area_whose_only_entry_is_a_forbidden_helix() {
             "max_radial_engagement_mm": 0.5,
         })
     };
-    let stock_edge =
-        || serde_json::json!({"kind": "stock_edge", "angle_rad": 0.05235987755982989});
+    let stock_edge = || serde_json::json!({"kind": "stock_edge", "angle_rad": 0.05235987755982989});
     let slot = |width: f64| -> Rect { [[10., 14. - width / 2.], [22., 14. + width / 2.]] };
     // 2.8 mm: no helix fits at all. 5 mm: a helix would fit, and the entry
     // forbids it. Both are listed; both leave the rest to be cut.

@@ -915,6 +915,12 @@ pub struct EngagementFrontReport {
     /// stroke is refused, never entered (#309).
     #[serde(skip_serializing_if = "is_zero_f64")]
     pub confined_max_engagement_deg: f64,
+    /// Slots of confined strokes that were ramped down into first, and the
+    /// length of those ramps (`ramp_into_slots`).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub confined_ramps: usize,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub confined_ramp_mm: f64,
     /// Largest radial width the steering grid predicted for a planned step.
     /// A grid estimate (see `engagement_grid_mm`); the proven bound is
     /// `proven_max_engagement_deg`.
@@ -1069,6 +1075,8 @@ impl Default for EngagementFrontReport {
             confined_strokes: 0,
             confined_stroke_mm: 0.,
             confined_max_engagement_deg: 0.,
+            confined_ramps: 0,
+            confined_ramp_mm: 0.,
             max_estimated_engagement_mm: 0.,
             engagement_grid_mm: 0.,
             passes: 0,
@@ -2862,6 +2870,13 @@ fn flat_stroke(curve: &Curve) -> Option<Stroke> {
         Curve::Helix { .. } => None,
     }
 }
+/// How far a stroke strays from its chord.
+fn sagitta(s: &Stroke) -> f64 {
+    s.arc.map_or(0., |(centre, sweep)| {
+        let radius = metallic::hypot(s.a[0] - centre[0], s.a[1] - centre[1]);
+        radius * (1. - metallic::cos((sweep / 2.).clamp(-PI, PI)))
+    })
+}
 /// The length of a stroke.
 fn stroke_length(s: Stroke) -> f64 {
     match s.arc {
@@ -3163,6 +3178,9 @@ pub(crate) struct EngagementFrontPlan {
     area_mm2: Option<(f64, f64)>,
     /// The paths of this level's ramp entries: slots cut to depth.
     ramp_slots: Vec<(Point, Point)>,
+    /// Ends of the queued entry strokes that take more than half the cutter's
+    /// width (`ramp_into_slots`).
+    slotted: Vec<[Point; 2]>,
     /// Proofs of the strokes queued for the pass being planned.
     proof_memo: ProofMemo,
     /// A stroke the confined retry left without any bound, so nothing
@@ -3444,6 +3462,7 @@ impl EngagementFrontPlan {
             walls_done: false,
             area_mm2: None,
             ramp_slots: vec![],
+            slotted: vec![],
             proof_memo: ProofMemo::default(),
             unresolved: None,
             link_reach: std::cell::RefCell::new(None),
@@ -3738,11 +3757,7 @@ impl EngagementFrontPlan {
         s: Stroke,
         cancel: &impl CancelSignal,
     ) -> Result<bool, String> {
-        let sagitta = s.arc.map_or(0., |(centre, sweep)| {
-            let radius = metallic::hypot(s.a[0] - centre[0], s.a[1] - centre[1]);
-            radius * (1. - metallic::cos((sweep / 2.).clamp(-PI, PI)))
-        });
-        let near = self.r - crate::entry::skin(self.op.tolerance_mm) + sagitta;
+        let near = self.r - crate::entry::skin(self.op.tolerance_mm) + sagitta(&s);
         let top = self.z + self.material_guard();
         let (step, low) = (stock.cell_widths_mm(), stock.spec().min_mm);
         let size = stock.dimensions();
@@ -7319,6 +7334,10 @@ impl EngagementFrontPlan {
                             upper = upper.max(angle);
                         }
                         Confine::Entry(angle) => {
+                            if self.slots(&scene, stock, &curve, cancel)? {
+                                let (a, b) = (curve.start(), curve.end());
+                                self.slotted.push([[a[0], a[1]], [b[0], b[1]]]);
+                            }
                             self.pending[index].1 = MoveKind::Lead;
                             self.pending[index].2 = Some(entry_feed);
                             self.report.confined_strokes += 1;
@@ -8893,6 +8912,192 @@ impl EngagementFrontPlan {
         }
     }
 
+    /// Whether the cutter along `curve`, at the level, takes more than half
+    /// its width of what stands: cells of the stock that the sweeps of
+    /// `scene` left. (A bound on the contact
+    /// angle does not say: a thin skin round a corner is met on a wide arc.)
+    /// It looks at the cutter's leading rim: the piece may be far shorter than
+    /// the cutter, whose place at its start has gone over all behind that.
+    fn slots(
+        &self,
+        scene: &EngagementScene,
+        stock: &Stock,
+        curve: &Curve,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        const PLACES: usize = 5;
+        const ACROSS: usize = 16;
+        let Some(stroke) = flat_stroke(curve) else {
+            return Ok(false);
+        };
+        let top = self.z + self.material_guard();
+        let (step, low) = (stock.cell_widths_mm(), stock.spec().min_mm);
+        let size = stock.dimensions();
+        let stands = |p: Point| {
+            let [i, j] = [0, 1].map(|k| ((p[k] - low[k]) / step[k]).floor());
+            i >= 0.
+                && j >= 0.
+                && (i as usize) < size[0]
+                && (j as usize) < size[1]
+                && stock.stands_over(j as usize * size[0] + i as usize, top)
+        };
+        let mut standing = 0;
+        for i in 0..PLACES {
+            let f = (i + 1) as f64 / PLACES as f64;
+            let Stroke { a, b, .. } = stroke_part(stroke, f - 0.01, f);
+            let bit = metallic::hypot(b[0] - a[0], b[1] - a[1]);
+            if bit == 0. {
+                return Ok(false);
+            }
+            let along = [(b[0] - a[0]) / bit, (b[1] - a[1]) / bit];
+            for j in 0..ACROSS {
+                let side = 2. * (j as f64 + 0.5) / ACROSS as f64 - 1.;
+                let (side, ahead) = (self.r * side, self.r * (1. - side * side).sqrt());
+                let p = [
+                    b[0] + ahead * along[0] - side * along[1],
+                    b[1] + ahead * along[1] + side * along[0],
+                ];
+                standing += usize::from(stands(p) && !self.is_swept(scene, p, cancel)?);
+            }
+        }
+        Ok(2 * standing > PLACES * ACROSS)
+    }
+    /// Go down to the level in a ramp before each queued slot: entry strokes
+    /// (`Confine::Entry`) that follow one another, together longer than the
+    /// cutter's radius, each taking more than half its width (`slots`). A neck
+    /// barely wider than the cutter leaves no other way through, but at the
+    /// level's full depth the cutter would take all of it at once. It is
+    /// lifted out where the slot begins, ramps back and forth along the slot
+    /// at no more than the entry's angle, and ends where it was, at the level;
+    /// what the last leg left goes with the slot's own strokes.
+    ///
+    /// Shorter runs stay as they are: a ramp would turn round too often.
+    fn ramp_into_slots(&mut self, stock: &Stock, cancel: &impl CancelSignal) -> Result<(), String> {
+        let slotted = std::mem::take(&mut self.slotted);
+        if slotted.is_empty() {
+            return Ok(());
+        }
+        let z = self.z;
+        let near = 64. * self.op.tolerance_mm;
+        // (Halves that were joined again hold the ends of both.)
+        let slot = |(curve, kind, _): &(Curve, MoveKind, Option<f64>)| -> Option<Stroke> {
+            if *kind != MoveKind::Lead {
+                return None;
+            }
+            let stroke = flat_stroke(curve)?;
+            let on = |p: Point| match stroke.arc {
+                None => {
+                    crate::geometry::point_segment_distance_sq(p, stroke.a, stroke.b) <= near * near
+                }
+                Some(_) => [stroke.a, stroke.b]
+                    .iter()
+                    .any(|q| metallic::hypot(p[0] - q[0], p[1] - q[1]) <= near),
+            };
+            slotted
+                .iter()
+                .any(|ends| ends.iter().all(|&p| on(p)))
+                .then_some(stroke)
+        };
+        let mut index = 0;
+        while index < self.pending.len() {
+            let run: Vec<Stroke> = self.pending.range(index..).map_while(&slot).collect();
+            if run.is_empty() {
+                index += 1;
+                continue;
+            }
+            let ramp = self.slot_ramp(&run, z, stock, cancel)?;
+            let moves = ramp.len();
+            for (i, one) in ramp.into_iter().enumerate() {
+                self.pending.insert(index + i, one);
+            }
+            index += moves + run.len();
+        }
+        Ok(())
+    }
+    /// The moves up from the start of the slot `run` at `z` and down along it
+    /// to there again (`ramp_into_slots`); none where it is short or shallow.
+    fn slot_ramp(
+        &mut self,
+        run: &[Stroke],
+        z: f64,
+        stock: &Stock,
+        cancel: &impl CancelSignal,
+    ) -> Result<Vec<(Curve, MoveKind, Option<f64>)>, String> {
+        let length: f64 = run.iter().map(|s| stroke_length(*s)).sum();
+        if length < self.r {
+            return Ok(vec![]);
+        }
+        // (An arc lies within its own height of its chord.)
+        let chords: Vec<(Point, Point)> = run.iter().map(|s| (s.a, s.b)).collect();
+        let bulge = run.iter().map(sagitta).fold(0., f64::max);
+        let top = self
+            .guides
+            .cleared_path_start(run, z, stock, cancel)?
+            .min(self.guides.cell_path_height(stock, &chords, bulge))
+            .max(z);
+        let depth = top - z;
+        let angle = match (self.entry.ramp(), self.entry.helix()) {
+            (Some(ramp), _) => ramp.angle_rad,
+            (None, Some(helix)) => helix.angle_rad,
+            (None, None) => return Ok(vec![]),
+        };
+        if depth <= crate::entry::skin(self.op.tolerance_mm) {
+            return Ok(vec![]);
+        }
+        // A `RampEntry` says how short a span the tool may turn round on, and
+        // its own ramp leaves as much as a leg goes down over the slot: that
+        // is what the tool may take.
+        if let Some(ramp) = self.entry.ramp()
+            && (ramp.min_length_mm.is_none_or(|least| length < least)
+                || depth <= length * metallic::tan(angle))
+        {
+            return Ok(vec![]);
+        }
+        // As many legs there as back, so that it ends where it started. Where
+        // the slot begins a leg back takes the drop of two legs: that, at the
+        // cutter's whole width, is to be no more than a pass of the declared
+        // width takes at the whole depth of the material.
+        let gentle = 2. * self.r / self.width;
+        let pairs = (depth / (2. * length * metallic::tan(angle)))
+            .max(gentle.min(crate::entry::MAX_RAMP_LEGS / 2. - 1.))
+            .ceil();
+        if 2. * pairs > crate::entry::MAX_RAMP_LEGS {
+            return Ok(vec![]);
+        }
+        let legs = 2. * pairs;
+        let ramp = crate::entry::RampEntry {
+            angle_rad: metallic::atan(depth / (legs * length)),
+            min_length_mm: Some(length / 2.),
+            feed_mm_min: None,
+        };
+        let feed = Some(self.entry.feed_mm_min().unwrap_or(self.op.plunge_mm_min));
+        let at = run[0].a;
+        let mut moves = vec![(
+            Curve::Line {
+                start: [at[0], at[1], z],
+                end: [at[0], at[1], top],
+            },
+            MoveKind::Retract,
+            None,
+        )];
+        let curves = ramp.zigzag(run, top, z)?;
+        // (Rounding must not take one leg of it for enough.)
+        if curves
+            .first()
+            .is_none_or(|c| c.start() != [at[0], at[1], top])
+        {
+            return Ok(vec![]);
+        }
+        moves.extend(
+            curves
+                .into_iter()
+                .map(|curve| (curve, MoveKind::Lead, feed)),
+        );
+        self.report.confined_ramps += 1;
+        self.report.confined_ramp_mm += legs * length;
+        Ok(moves)
+    }
+
     pub(crate) fn next_motion_with_stock(
         &mut self,
         stock: &Stock,
@@ -8938,6 +9143,7 @@ impl EngagementFrontPlan {
                 self.finished = true;
             }
         }
+        self.ramp_into_slots(stock, cancel)?;
         // Entered from the level below: up to this one first, in one move
         // with the lift if that is what comes next.
         if !self.pending.is_empty()

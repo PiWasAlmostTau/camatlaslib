@@ -40,7 +40,7 @@ the tenth on `fix/swarf-certificate`,
 the eleventh on `fix/trace-breakthrough`,
 the next six on `fix/finishing-gaps`, the next five on `fix/scallop-links`, the next three on
 `fix/waterline-links`, the next five on `fix/scallop-walls`,
-the next on `fix/thin-faces`, the next on `fix/waterline-speed`, the next on `fix/one-wall-at-a-time`, the next on `fix/fillet-ridges` and `fix/fillet-planning`, the next on `fix/ring-ramps`, the next on `fix/tilted-rest`, the next on `fix/ring-gaps`, the next on `fix/quiet-proofs`, the next on `fix/stepup-air`, the last on `fix/roughing-floors`:
+the next on `fix/thin-faces`, the next on `fix/waterline-speed`, the next on `fix/one-wall-at-a-time`, the next on `fix/fillet-ridges` and `fix/fillet-planning`, the next on `fix/ring-ramps`, the next on `fix/tilted-rest`, the next on `fix/ring-gaps`, the next on `fix/quiet-proofs`, the next on `fix/stepup-air`, the next on `fix/roughing-floors`, the last on `fix/slot-ramps`:
 
 | What was wrong | What changed |
 |---|---|
@@ -86,6 +86,7 @@ the next on `fix/thin-faces`, the next on `fix/waterline-speed`, the next on `fi
 | `MultiaxisFinish` plans slowly beside walls: each move it is about to halve was first searched for how deep it cuts, and the answer dropped | that is asked only of a move that is not halved again; the path is the same |
 | Adaptive `Roughing` goes round walls it has cut again at every step-up, where they stand askew to the axes: the proof that they are clear ran out of work | the proof goes along the path, from one committed cut to the next |
 | One `Roughing` steps evenly down, so a part with several flat floors needs one for each, and each goes over the same ground and slopes again | `floors_mm`: a layer of its own on each floor, after the full layer below it. The same change follows a cut round a corner, where the proof above still ran out of work |
+| Adaptive clearing slots a neck barely wider than the cutter at the layer's whole depth, as entry motion | it ramps down along the neck first, back and forth at the entry's angle |
 
 ## Known and not fixed yet
 
@@ -116,3 +117,7 @@ Worst first, as Atlas meets them:
     the cutter.
 15. `Facing` cuts its depth twice where the stock's top is a rounding error more than one `stepdown_mm` over the floor.
 16. `Roughing` by offset goes round upright walls again at every step-up.
+17. In a stock of solid cells, a pass made deeper than the flutes are long is not recorded beside a wall, where a film
+    thinner than the skin may stand over the flutes. A later layer over it then goes round that wall again, in air.
+18. A slot shorter than the cutter's radius is still cut at the layer's whole depth as a lead. So is,
+    with a `RampEntry`, one shorter than its `min_length_mm` or no deeper than one leg goes down along it.
