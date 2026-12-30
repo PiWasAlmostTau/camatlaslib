@@ -119,7 +119,11 @@ Worst first, as Atlas meets them:
 16. `Roughing` by offset goes round upright walls again at every step-up.
 17. In a stock of solid cells, a pass made deeper than the flutes are long is not recorded beside a wall, where a film
     thinner than the skin may stand over the flutes. A later layer over it then goes round that wall again, in air.
-18. A slot shorter than the cutter's radius, or that takes more than half its width over less than 0.4 of it, is still cut at the layer's whole depth as a lead. So is one that would
-    need more than 1000 legs, and with a `RampEntry` one shorter than its `min_length_mm` or no deeper than one leg goes
-    down along it. The report gives the heaviest such stroke: `confined_max_section_mm2`, its width and its place. (They
-    replace `confined_slots` and `confined_slot_depth_mm` of 46ada2cb, which counted short strokes into corners as slots.)
+18. A slot shorter than the cutter's radius, or that takes more than half its width over less than 0.4 of it, is still
+    cut at the layer's whole depth as a lead. So is one that would need more than 1000 legs, and with a `RampEntry` one
+    shorter than its `min_length_mm` or no deeper than one leg goes down along it. The report gives the heaviest such
+    stroke: `confined_max_section_mm2`, its width and its place. (They replace `confined_slots` and
+    `confined_slot_depth_mm` of 46ada2cb, which counted short strokes into corners as slots.)
+19. The last stroke into a square corner takes about three times what a pass does, over less than 1 mm (115 mm3 for each
+    mm, where a 2 mm pass 20 mm deep takes 40), and so does the way through a neck 7 mm long for a 10 mm cutter between
+    square rooms (122). Both are leads, at the entry's feed.
