@@ -921,12 +921,16 @@ pub struct EngagementFrontReport {
     pub confined_ramps: usize,
     #[serde(skip_serializing_if = "is_zero_f64")]
     pub confined_ramp_mm: f64,
-    /// Such slots that no ramp was made for, cut at once at the depth of what
-    /// stood in them, and the deepest of them (`slot_ramp` says why).
-    #[serde(skip_serializing_if = "is_zero")]
-    pub confined_slots: usize,
+    /// The most stock a confined stroke takes that was not ramped down into:
+    /// mm3 for each mm of its way, the radial width it takes there, and the
+    /// tool centre. Estimated at places along each stroke from the stock's
+    /// cells (`Taken`).
     #[serde(skip_serializing_if = "is_zero_f64")]
-    pub confined_slot_depth_mm: f64,
+    pub confined_max_section_mm2: f64,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub confined_max_section_width_mm: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confined_max_section_at_mm: Option<Point>,
     /// Largest radial width the steering grid predicted for a planned step.
     /// A grid estimate (see `engagement_grid_mm`); the proven bound is
     /// `proven_max_engagement_deg`.
@@ -1083,8 +1087,9 @@ impl Default for EngagementFrontReport {
             confined_max_engagement_deg: 0.,
             confined_ramps: 0,
             confined_ramp_mm: 0.,
-            confined_slots: 0,
-            confined_slot_depth_mm: 0.,
+            confined_max_section_mm2: 0.,
+            confined_max_section_width_mm: 0.,
+            confined_max_section_at_mm: None,
             max_estimated_engagement_mm: 0.,
             engagement_grid_mm: 0.,
             passes: 0,
@@ -2961,6 +2966,7 @@ const RETRY_SCALE: f64 = 0.95;
 const RETRY_CHUNK: usize = 4;
 struct PassMark {
     pending: usize,
+    confined: usize,
     journal: usize,
     report: EngagementFrontReport,
     position: [f64; 3],
@@ -2969,6 +2975,18 @@ struct PassMark {
 }
 
 type Pending = (Curve, MoveKind, Option<f64>);
+
+/// What an entry stroke takes of the stock (`EngagementFrontPlan::taken`).
+struct Taken {
+    ends: [Point; 2],
+    /// The length over which that is more than half the cutter's width.
+    slot_mm: f64,
+    /// Where it takes most: the stock for each mm of way, the width, and the
+    /// tool centre.
+    section_mm2: f64,
+    width_mm: f64,
+    at: Point,
+}
 
 /// Whether two curves are the same to the bit (so every computation on
 /// them gives the same result).
@@ -3186,9 +3204,8 @@ pub(crate) struct EngagementFrontPlan {
     area_mm2: Option<(f64, f64)>,
     /// The paths of this level's ramp entries: slots cut to depth.
     ramp_slots: Vec<(Point, Point)>,
-    /// Ends of the queued entry strokes that take more than half the cutter's
-    /// width (`ramp_into_slots`).
-    slotted: Vec<[Point; 2]>,
+    /// What the queued entry strokes take (`ramp_into_slots`).
+    confined: Vec<Taken>,
     /// Proofs of the strokes queued for the pass being planned.
     proof_memo: ProofMemo,
     /// A stroke the confined retry left without any bound, so nothing
@@ -3470,7 +3487,7 @@ impl EngagementFrontPlan {
             walls_done: false,
             area_mm2: None,
             ramp_slots: vec![],
-            slotted: vec![],
+            confined: vec![],
             proof_memo: ProofMemo::default(),
             unresolved: None,
             link_reach: std::cell::RefCell::new(None),
@@ -6847,6 +6864,7 @@ impl EngagementFrontPlan {
     fn checkpoint(&mut self) -> PassMark {
         PassMark {
             pending: self.pending.len(),
+            confined: self.confined.len(),
             journal: self.layer.as_ref().unwrap().journal.len(),
             report: self.report.clone(),
             position: self.position,
@@ -6856,6 +6874,7 @@ impl EngagementFrontPlan {
     }
     fn rollback(&mut self, mark: &PassMark) {
         self.pending.truncate(mark.pending);
+        self.confined.truncate(mark.confined);
         self.layer.as_mut().unwrap().undo(mark.journal);
         let replans = self.report.engagement_replans;
         self.report = mark.report.clone();
@@ -7342,10 +7361,8 @@ impl EngagementFrontPlan {
                             upper = upper.max(angle);
                         }
                         Confine::Entry(angle) => {
-                            if self.slots(&scene, stock, &curve, cancel)? {
-                                let (a, b) = (curve.start(), curve.end());
-                                self.slotted.push([[a[0], a[1]], [b[0], b[1]]]);
-                            }
+                            let taken = self.taken(&scene, stock, &curve, cancel)?;
+                            self.confined.extend(taken);
                             self.pending[index].1 = MoveKind::Lead;
                             self.pending[index].2 = Some(entry_feed);
                             self.report.confined_strokes += 1;
@@ -8920,44 +8937,57 @@ impl EngagementFrontPlan {
         }
     }
 
-    /// Whether the cutter along `curve`, at the level, takes more than half
-    /// its width of what stands: cells of the stock that the sweeps of
-    /// `scene` left. (A bound on the contact
-    /// angle does not say: a thin skin round a corner is met on a wide arc.)
-    /// It looks at the cutter's leading rim: the piece may be far shorter than
-    /// the cutter, whose place at its start has gone over all behind that.
-    fn slots(
+    /// What the cutter along `curve`, at the level, takes of what stands:
+    /// cells of the stock that the sweeps of `scene` left. (A bound on the
+    /// contact angle does not say: a thin skin round a corner is met on a wide
+    /// arc.) It looks at the cutter's leading rim: the piece may be far shorter
+    /// than the cutter, whose place at its start has gone over all behind that.
+    fn taken(
         &self,
         scene: &EngagementScene,
         stock: &Stock,
         curve: &Curve,
         cancel: &impl CancelSignal,
-    ) -> Result<bool, String> {
-        const PLACES: usize = 5;
+    ) -> Result<Option<Taken>, String> {
         const ACROSS: usize = 16;
         let Some(stroke) = flat_stroke(curve) else {
-            return Ok(false);
+            return Ok(None);
         };
+        // (Close enough together for the most of it to lie near one.)
+        let length = stroke_length(stroke);
+        let places = (8. * length / self.r).ceil().clamp(5., 1000.) as usize;
         let top = self.z + self.material_guard();
         let (step, low) = (stock.cell_widths_mm(), stock.spec().min_mm);
         let size = stock.dimensions();
+        // Where stock stands: how high over the level for certain, and at most.
         let stands = |p: Point| {
             let [i, j] = [0, 1].map(|k| ((p[k] - low[k]) / step[k]).floor());
-            i >= 0.
-                && j >= 0.
-                && (i as usize) < size[0]
-                && (j as usize) < size[1]
-                && stock.stands_over(j as usize * size[0] + i as usize, top)
+            if i < 0. || j < 0. || i as usize >= size[0] || j as usize >= size[1] {
+                return None;
+            }
+            let cell = j as usize * size[0] + i as usize;
+            let bounds = stock.cells()[cell];
+            stock
+                .stands_over(cell, top)
+                .then_some([(bounds.lower_mm - self.z).max(0.), bounds.upper_mm - self.z])
         };
-        let mut standing = 0;
-        for i in 0..PLACES {
-            let f = (i + 1) as f64 / PLACES as f64;
+        let mut most = Taken {
+            ends: [stroke.a, stroke.b],
+            slot_mm: 0.,
+            section_mm2: 0.,
+            width_mm: 0.,
+            at: stroke.a,
+        };
+        let across = 2. * self.r / ACROSS as f64;
+        for i in 0..places {
+            let f = (i + 1) as f64 / places as f64;
             let Stroke { a, b, .. } = stroke_part(stroke, f - 0.01, f);
             let bit = metallic::hypot(b[0] - a[0], b[1] - a[1]);
             if bit == 0. {
-                return Ok(false);
+                return Ok(None);
             }
             let along = [(b[0] - a[0]) / bit, (b[1] - a[1]) / bit];
+            let mut met = vec![];
             for j in 0..ACROSS {
                 let side = 2. * (j as f64 + 0.5) / ACROSS as f64 - 1.;
                 let (side, ahead) = (self.r * side, self.r * (1. - side * side).sqrt());
@@ -8965,30 +8995,59 @@ impl EngagementFrontPlan {
                     b[0] + ahead * along[0] - side * along[1],
                     b[1] + ahead * along[1] + side * along[0],
                 ];
-                standing += usize::from(stands(p) && !self.is_swept(scene, p, cancel)?);
+                if let Some(height) = stands(p)
+                    && !self.is_swept(scene, p, cancel)?
+                {
+                    met.push(height);
+                }
+            }
+            // An earlier cut that took a cell in part leaves the cell its old
+            // top as a bound. It counts as high as the certain stock beside
+            // it, and half its bound where there is none.
+            let certain: Vec<f64> = met.iter().map(|h| h[0]).filter(|&h| h > 0.).collect();
+            let beside = certain.iter().sum::<f64>() / certain.len().max(1) as f64;
+            let height = |[low, high]: [f64; 2]| {
+                if low > 0. {
+                    low
+                } else if beside > 0. {
+                    high.min(beside)
+                } else {
+                    high / 2.
+                }
+            };
+            let width = across * met.len() as f64;
+            let section = across * met.iter().map(|&h| height(h)).sum::<f64>();
+            if width > self.r {
+                most.slot_mm += length / places as f64;
+            }
+            if section > most.section_mm2 {
+                (most.section_mm2, most.width_mm, most.at) = (section, width, b);
             }
         }
-        Ok(2 * standing > PLACES * ACROSS)
+        Ok(Some(most))
     }
     /// Go down to the level in a ramp before each queued slot: entry strokes
-    /// (`Confine::Entry`) that follow one another, together longer than the
-    /// cutter's radius, each taking more than half its width (`slots`). A neck
-    /// barely wider than the cutter leaves no other way through, but at the
-    /// level's full depth the cutter would take all of it at once. It is
-    /// lifted out where the slot begins, ramps back and forth along the slot
-    /// at no more than the entry's angle, and ends where it was, at the level;
-    /// what the last leg left goes with the slot's own strokes.
+    /// (`Confine::Entry`) that follow one another over the cutter's radius or
+    /// more, and take more than half its width (`taken`) over 0.4 of that (into
+    /// a square corner they do so over about 0.15). A neck barely wider than
+    /// the cutter leaves no other way through, but at the level's full depth
+    /// the cutter would take all of it at once. It is lifted out where the
+    /// first of them begins, ramps back and forth along them at no more than
+    /// the entry's angle, and ends where it was, at the level; what the last
+    /// leg left goes with the strokes themselves.
     ///
-    /// Shorter runs stay as they are: a ramp would turn round too often.
+    /// Shorter runs stay as they are: a ramp would turn round too often. What
+    /// the strokes without a ramp take at most is reported.
     fn ramp_into_slots(&mut self, stock: &Stock, cancel: &impl CancelSignal) -> Result<(), String> {
-        let slotted = std::mem::take(&mut self.slotted);
-        if slotted.is_empty() {
+        let confined = std::mem::take(&mut self.confined);
+        if confined.is_empty() {
             return Ok(());
         }
         let z = self.z;
         let near = 64. * self.op.tolerance_mm;
-        // (Halves that were joined again hold the ends of both.)
-        let slot = |(curve, kind, _): &(Curve, MoveKind, Option<f64>)| -> Option<Stroke> {
+        // An entry stroke and what was found along it. (Halves that were
+        // joined again hold the ends of both.)
+        let entry = |(curve, kind, _): &Pending| -> Option<(Stroke, Vec<usize>)> {
             if *kind != MoveKind::Lead {
                 return None;
             }
@@ -9001,27 +9060,46 @@ impl EngagementFrontPlan {
                     .iter()
                     .any(|q| metallic::hypot(p[0] - q[0], p[1] - q[1]) <= near),
             };
-            slotted
-                .iter()
-                .any(|ends| ends.iter().all(|&p| on(p)))
-                .then_some(stroke)
+            let of: Vec<usize> = (0..confined.len())
+                .filter(|&k| confined[k].ends.iter().all(|&p| on(p)))
+                .collect();
+            Some((stroke, of))
         };
+        let slot_mm = |of: &[usize]| of.iter().map(|&k| confined[k].slot_mm).sum::<f64>();
         let mut index = 0;
         while index < self.pending.len() {
-            let run: Vec<Stroke> = self.pending.range(index..).map_while(&slot).collect();
+            let mut run = vec![];
+            let mut of = vec![];
+            for (stroke, its) in self.pending.range(index..).map_while(&entry) {
+                if slot_mm(&its) == 0. {
+                    if run.is_empty() {
+                        run.push(stroke);
+                        of = its;
+                    }
+                    break;
+                }
+                run.push(stroke);
+                of.extend(its);
+            }
             if run.is_empty() {
                 index += 1;
                 continue;
             }
-            let depth = self.slot_top(&run, z, stock, cancel)? - z;
-            if depth <= crate::entry::skin(self.op.tolerance_mm) {
-                index += run.len();
-                continue;
-            }
-            let ramp = self.slot_ramp(&run, z, depth)?;
+            let length: f64 = run.iter().map(|s| stroke_length(*s)).sum();
+            let ramp = if slot_mm(&of) > 0.4 * self.r && length >= self.r {
+                let depth = self.slot_top(&run, z, stock, cancel)? - z;
+                self.slot_ramp(&run, z, depth)?
+            } else {
+                vec![]
+            };
             if ramp.is_empty() {
-                self.report.confined_slots += 1;
-                self.report.confined_slot_depth_mm = self.report.confined_slot_depth_mm.max(depth);
+                for taken in of.iter().map(|&k| &confined[k]) {
+                    if taken.section_mm2 > self.report.confined_max_section_mm2 {
+                        self.report.confined_max_section_mm2 = taken.section_mm2;
+                        self.report.confined_max_section_width_mm = taken.width_mm;
+                        self.report.confined_max_section_at_mm = Some(taken.at);
+                    }
+                }
             }
             let moves = ramp.len();
             for (i, one) in ramp.into_iter().enumerate() {
@@ -9049,8 +9127,8 @@ impl EngagementFrontPlan {
             .max(z))
     }
     /// The moves up by `depth` from the start of the slot `run` at `z` and
-    /// down along it to there again (`ramp_into_slots`). None where it is
-    /// shorter than the cutter's radius, where the entry's ramp may not turn
+    /// down along it to there again (`ramp_into_slots`). None where
+    /// nothing stands, where the entry's ramp may not turn
     /// round on it or takes as much itself, and where it needs too many legs.
     fn slot_ramp(
         &mut self,
@@ -9059,7 +9137,7 @@ impl EngagementFrontPlan {
         depth: f64,
     ) -> Result<Vec<(Curve, MoveKind, Option<f64>)>, String> {
         let length: f64 = run.iter().map(|s| stroke_length(*s)).sum();
-        if length < self.r {
+        if depth <= crate::entry::skin(self.op.tolerance_mm) {
             return Ok(vec![]);
         }
         let top = z + depth;

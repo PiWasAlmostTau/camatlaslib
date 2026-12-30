@@ -1103,17 +1103,23 @@ the notch between them is sharp, reported as a `seam_closing` of half that.
     or an endpoint check. A level arc has the same half turn: just before
     any pose the cutter was behind it along the arc, so everything behind is
     already cut. It is used where the wider query does not settle, which in
-    solid material it never does for an arc. Where such strokes that take
-    more than half the cutter's width run on for longer than the cutter's
-    radius (a neck between two rooms), the cutter first ramps down along
-    them, back and forth at no more than the entry's angle
-    (`confined_ramps`, `confined_ramp_mm`), going down by no more at a time
-    than takes what a pass of the declared width takes at the layer's depth.
-    A shorter slot is cut at the layer's depth. So is one that would need
-    more than 1000 legs, and with a `RampEntry` one shorter than its
-    `min_length_mm` (or with none set), or no deeper than one leg at its
-    angle goes down along it. `confined_slots` counts these, and
-    `confined_slot_depth_mm` is the deepest. Neither the engagement
+    solid material it never does for an arc. Where such strokes, one
+    after another, run on for the cutter's radius or more, and take more
+    than half its width over 0.4 of that (a neck between two rooms, and the
+    arc into it), the cutter first ramps down along them, back and
+    forth at no more than the entry's angle (`confined_ramps`,
+    `confined_ramp_mm`), going down by no more at a time than takes what a
+    pass of the declared width takes at the layer's depth. A shorter slot is
+    cut at the layer's depth. So is one that would need more than 1000 legs,
+    and with a `RampEntry` one shorter than its `min_length_mm` (or with none
+    set), or no deeper than one leg at its angle goes down along it.
+    `confined_max_section_mm2` is the most a stroke without a ramp takes, in
+    mm3 for each mm of its way, with the radial width there
+    (`confined_max_section_width_mm`) and the tool centre
+    (`confined_max_section_at_mm`): an estimate, at places along each stroke,
+    from the stock's cells. A cell that an earlier cut took in part counts
+    as high as the certain stock beside it, or half of what may stand in it:
+    too much where that cut left a thin film. Neither the engagement
     limit nor `max_corner_engagement_deg` holds on such a ramp. An unproven
     straight stroke is halved so that only the stretch without a proof
     becomes entry motion; an arc becomes entry motion as a whole.
