@@ -1109,9 +1109,11 @@ the notch between them is sharp, reported as a `seam_closing` of half that.
     them, back and forth at no more than the entry's angle
     (`confined_ramps`, `confined_ramp_mm`), going down by no more at a time
     than takes what a pass of the declared width takes at the layer's depth.
-    A shorter slot is cut at the layer's depth. So is, with a `RampEntry`,
-    one shorter than its `min_length_mm` (or with none set), or no deeper
-    than one leg at its angle goes down along it. Neither the engagement
+    A shorter slot is cut at the layer's depth. So is one that would need
+    more than 1000 legs, and with a `RampEntry` one shorter than its
+    `min_length_mm` (or with none set), or no deeper than one leg at its
+    angle goes down along it. `confined_slots` counts these, and
+    `confined_slot_depth_mm` is the deepest. Neither the engagement
     limit nor `max_corner_engagement_deg` holds on such a ramp. An unproven
     straight stroke is halved so that only the stretch without a proof
     becomes entry motion; an arc becomes entry motion as a whole.

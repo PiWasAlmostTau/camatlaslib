@@ -38,7 +38,7 @@ def rooms(half=10, neck=NECK, solid=False):
 def sections(half=10, neck=NECK, blank=None, angle=3, **options):
     """How far each move in the neck goes down, its length and the stock it takes (mm3 for each mm of way).
 
-    And the length of all ramps in the report, and the stock left.
+    And from the report the length of all ramps and the depths of slots cut without one, and the stock left.
     """
     cutter = camlib.EndMill("e10", diameter=WIDE, flute_length=40, overall_length=100, shank_diameter=WIDE)
     tool = camlib.ToolAssembly("d10", cutter, 60, 120, (camlib.HolderSection(60, 120, 40, 40),))
@@ -71,7 +71,7 @@ def sections(half=10, neck=NECK, blank=None, angle=3, **options):
         before = None
         for update in sim.run_operations():
             if isinstance(update, OperationUpdate) and update.stage == "end":
-                ramps = sum(layer["clearing"].get("confined_ramp_mm", 0) for layer in update.report["layers"])
+                fronts = [layer["clearing"] for layer in update.report["layers"]]
             if not isinstance(update, Update):
                 continue
             curve = update.motion["curve"]
@@ -86,7 +86,9 @@ def sections(half=10, neck=NECK, blank=None, angle=3, **options):
             else:
                 before = sim.state.volume()["remaining_upper_mm3"]
         left = sim.state.volume()["remaining_upper_mm3"]
-    return found, ramps, left
+    ramps = sum(front.get("confined_ramp_mm", 0) for front in fronts)
+    slots = [front["confined_slot_depth_mm"] for front in fronts if front.get("confined_slots")]
+    return found, ramps, slots, left
 
 
 def most(found):
@@ -95,7 +97,7 @@ def most(found):
 
 class SlotRampTests(unittest.TestCase):
     def test_a_neck_is_ramped_down_along(self):
-        found, ramps, left = sections()
+        found, ramps, _, left = sections()
         self.assertGreater(ramps, 0)
         # Slotted at once it would be the cutter's width by 20 mm deep.
         self.assertLess(most(found), WIDE * 20 / 4)
@@ -107,25 +109,30 @@ class SlotRampTests(unittest.TestCase):
 
     def test_a_leg_over_a_long_neck_goes_down_no_more_than_a_pass_takes(self):
         """At 3 degrees one leg along 160 mm would go down 8 mm, and there and back 16."""
-        found, ramps, _ = sections(half=80)
+        found, ramps, _, _ = sections(half=80)
         self.assertGreater(ramps, 0)
         self.assertLess(most(found), 1.2 * 2 * 20)
 
     def test_legs_stay_shallow_with_a_clearance_over_the_stock(self):
-        found, ramps, _ = sections(half=30, angle=8, stepdown_mm=2, ramp_clearance_mm=4)
+        found, ramps, _, _ = sections(half=30, angle=8, stepdown_mm=2, ramp_clearance_mm=4)
         self.assertGreater(ramps, 0)
         self.assertLess(most(found), 1.25 * 2 * 2)
 
     def test_no_ramp_where_the_corner_strokes_take_little(self):
         """A neck 16 mm wide is cleared by passes; what they leave at its corners is no slot."""
-        _, ramps, _ = sections(half=20, neck=16)
+        _, ramps, _, _ = sections(half=20, neck=16)
         self.assertEqual(ramps, 0)
 
     def test_no_ramp_along_a_neck_the_blank_has_open(self):
         """A casting: 0.3 mm stands on the neck's walls, nothing in its middle."""
         cast = rooms(half=15, neck=NECK - 0.6, solid=True)
-        _, ramps, _ = sections(half=15, blank=StockMesh.from_triangles(cast.triangles))
+        _, ramps, _, _ = sections(half=15, blank=StockMesh.from_triangles(cast.triangles))
         self.assertEqual(ramps, 0)
+
+    def test_a_slot_too_short_for_a_ramp_is_reported(self):
+        _, ramps, slots, _ = sections(half=1.5)
+        self.assertEqual(ramps, 0)
+        self.assertEqual([round(depth, 2) for depth in slots], [20])
 
 
 if __name__ == "__main__":

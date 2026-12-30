@@ -10,6 +10,7 @@ is refused the same way, for Pocket and AdaptivePocket alike.
 """
 
 from dataclasses import replace
+import math
 import unittest
 
 from camlib.operations import HelicalEntry, RampEntry
@@ -80,24 +81,31 @@ class NoEntryTest(unittest.TestCase):
         self.assertTrue((slot_floor(heights) == FLOOR).all())
         # An earlier pocket (it plunges) opens the first 8 mm of the slot;
         # the adaptive pocket, with no entry given, then starts there and
-        # clears the rest: no helix, and no descent into standing stock.
+        # clears the rest: no helix, and no straight descent into standing stock.
         opener = replace(slot_job(None, region=((3.0, 9.5), (11.0, 14.5)))['operations'][0], id='opener')
         job = adaptive_job(None)
         job['operations'] = (opener, job['operations'][0])
         _, motions, report, _ = run(job)
         heights = Heights((32, 24, 10))
-        cuts = 0
+        cuts = ramped = 0
         for motion in motions:
             curve = motion['curve']
             if motion['operation'] == 'slot':
                 a, b = curve['start'], curve['end']
                 self.assertNotEqual(curve['kind'], 'helix', motion)
-                if b[2] < a[2]:
-                    self.assertEqual(a[:2], b[:2], motion)
+                along = math.dist(a[:2], b[:2])
+                if b[2] < a[2] and along:
+                    # The slot is ramped down along from there, no steeper
+                    # than the entry's helix, not cut at once at its depth.
+                    self.assertEqual(motion['kind'], 'lead', motion)
+                    self.assertLessEqual(a[2] - b[2], along * math.tan(math.radians(3)), motion)
+                    ramped += 1
+                elif b[2] < a[2]:
                     self.assertLessEqual(heights.under(b[0], b[1]), b[2] + 0.02, motion)
                 cuts += motion['kind'] == 'cut'
             heights.cut(curve)
         self.assertGreater(cuts, 0)
+        self.assertGreater(ramped, 0)
         self.assertEqual(report['helical_entries'], 0)
         self.assertTrue((slot_floor(heights) == FLOOR).all())
 

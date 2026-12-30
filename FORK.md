@@ -119,5 +119,6 @@ Worst first, as Atlas meets them:
 16. `Roughing` by offset goes round upright walls again at every step-up.
 17. In a stock of solid cells, a pass made deeper than the flutes are long is not recorded beside a wall, where a film
     thinner than the skin may stand over the flutes. A later layer over it then goes round that wall again, in air.
-18. A slot shorter than the cutter's radius is still cut at the layer's whole depth as a lead. So is,
-    with a `RampEntry`, one shorter than its `min_length_mm` or no deeper than one leg goes down along it.
+18. A slot shorter than the cutter's radius is still cut at the layer's whole depth as a lead. So is one that would
+    need more than 1000 legs, and with a `RampEntry` one shorter than its `min_length_mm` or no deeper than one leg goes
+    down along it. The report counts them (`confined_slots`) and gives the deepest (`confined_slot_depth_mm`).

@@ -921,6 +921,12 @@ pub struct EngagementFrontReport {
     pub confined_ramps: usize,
     #[serde(skip_serializing_if = "is_zero_f64")]
     pub confined_ramp_mm: f64,
+    /// Such slots that no ramp was made for, cut at once at the depth of what
+    /// stood in them, and the deepest of them (`slot_ramp` says why).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub confined_slots: usize,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub confined_slot_depth_mm: f64,
     /// Largest radial width the steering grid predicted for a planned step.
     /// A grid estimate (see `engagement_grid_mm`); the proven bound is
     /// `proven_max_engagement_deg`.
@@ -1077,6 +1083,8 @@ impl Default for EngagementFrontReport {
             confined_max_engagement_deg: 0.,
             confined_ramps: 0,
             confined_ramp_mm: 0.,
+            confined_slots: 0,
+            confined_slot_depth_mm: 0.,
             max_estimated_engagement_mm: 0.,
             engagement_grid_mm: 0.,
             passes: 0,
@@ -9005,7 +9013,16 @@ impl EngagementFrontPlan {
                 index += 1;
                 continue;
             }
-            let ramp = self.slot_ramp(&run, z, stock, cancel)?;
+            let depth = self.slot_top(&run, z, stock, cancel)? - z;
+            if depth <= crate::entry::skin(self.op.tolerance_mm) {
+                index += run.len();
+                continue;
+            }
+            let ramp = self.slot_ramp(&run, z, depth)?;
+            if ramp.is_empty() {
+                self.report.confined_slots += 1;
+                self.report.confined_slot_depth_mm = self.report.confined_slot_depth_mm.max(depth);
+            }
             let moves = ramp.len();
             for (i, one) in ramp.into_iter().enumerate() {
                 self.pending.insert(index + i, one);
@@ -9014,36 +9031,43 @@ impl EngagementFrontPlan {
         }
         Ok(())
     }
-    /// The moves up from the start of the slot `run` at `z` and down along it
-    /// to there again (`ramp_into_slots`); none where it is short or shallow.
-    fn slot_ramp(
-        &mut self,
+    /// The height at which the cutter is clear of the stock all along `run`.
+    fn slot_top(
+        &self,
         run: &[Stroke],
         z: f64,
         stock: &Stock,
         cancel: &impl CancelSignal,
+    ) -> Result<f64, String> {
+        // (An arc lies within its own height of its chord.)
+        let chords: Vec<(Point, Point)> = run.iter().map(|s| (s.a, s.b)).collect();
+        let bulge = run.iter().map(sagitta).fold(0., f64::max);
+        Ok(self
+            .guides
+            .cleared_path_start(run, z, stock, cancel)?
+            .min(self.guides.cell_path_height(stock, &chords, bulge))
+            .max(z))
+    }
+    /// The moves up by `depth` from the start of the slot `run` at `z` and
+    /// down along it to there again (`ramp_into_slots`). None where it is
+    /// shorter than the cutter's radius, where the entry's ramp may not turn
+    /// round on it or takes as much itself, and where it needs too many legs.
+    fn slot_ramp(
+        &mut self,
+        run: &[Stroke],
+        z: f64,
+        depth: f64,
     ) -> Result<Vec<(Curve, MoveKind, Option<f64>)>, String> {
         let length: f64 = run.iter().map(|s| stroke_length(*s)).sum();
         if length < self.r {
             return Ok(vec![]);
         }
-        // (An arc lies within its own height of its chord.)
-        let chords: Vec<(Point, Point)> = run.iter().map(|s| (s.a, s.b)).collect();
-        let bulge = run.iter().map(sagitta).fold(0., f64::max);
-        let top = self
-            .guides
-            .cleared_path_start(run, z, stock, cancel)?
-            .min(self.guides.cell_path_height(stock, &chords, bulge))
-            .max(z);
-        let depth = top - z;
+        let top = z + depth;
         let angle = match (self.entry.ramp(), self.entry.helix()) {
             (Some(ramp), _) => ramp.angle_rad,
             (None, Some(helix)) => helix.angle_rad,
             (None, None) => return Ok(vec![]),
         };
-        if depth <= crate::entry::skin(self.op.tolerance_mm) {
-            return Ok(vec![]);
-        }
         // A `RampEntry` says how short a span the tool may turn round on, and
         // its own ramp leaves as much as a leg goes down over the slot: that
         // is what the tool may take.
