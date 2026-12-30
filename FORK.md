@@ -127,3 +127,7 @@ Worst first, as Atlas meets them:
 19. The last stroke into a square corner takes about three times what a pass does, over less than 1 mm (115 mm3 for each
     mm, where a 2 mm pass 20 mm deep takes 40), and so does the way through a neck 7 mm long for a 10 mm cutter between
     square rooms (122). Both are leads, at the entry's feed.
+20. `Roughing` with a `RampEntry` refuses the whole run at the first enclosed area too short to ramp in, so a long slot
+    beside a short nick stays uncut. With a helix such an area is listed in `unentered_areas` and the rest is cut.
+21. A slot 0.04 mm wider than the cutter is left by `Roughing` without being in `unentered_areas`; only
+    `residual_unresolved_area_mm2` shows it. (20 and 21 are as reported from use, not yet reproduced here.)
