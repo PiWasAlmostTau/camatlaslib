@@ -165,6 +165,36 @@ pub(crate) fn stepup_layers(z: f64, above: f64, stepup: f64, guard: f64) -> Vec<
     (1..count).map(|j| z + j as f64 * pitch).collect()
 }
 
+/// The layers cut after the full layer at `z`, ascending, below `above`: one on
+/// each of the `floors` between, and the step-ups between those. A floor is
+/// material the full layer kept off, so it lies in the step-up's band, and what
+/// lies beside it is down at `z` already.
+fn layers_above(z: f64, above: f64, stepup: Option<f64>, floors: &[f64], guard: f64) -> Vec<f64> {
+    let mut stops: Vec<f64> = floors
+        .iter()
+        .copied()
+        .filter(|&f| f > z + guard && f < above - guard)
+        .collect();
+    stops.sort_by(f64::total_cmp);
+    stops.dedup_by(|next, kept| *next - *kept <= guard);
+    let (mut layers, mut from) = (vec![], z);
+    for stop in stops {
+        layers.extend(
+            stepup
+                .iter()
+                .flat_map(|&s| stepup_layers(from, stop, s, guard)),
+        );
+        layers.push(stop);
+        from = stop;
+    }
+    layers.extend(
+        stepup
+            .iter()
+            .flat_map(|&s| stepup_layers(from, above, s, guard)),
+    );
+    layers
+}
+
 /// The region a step-up layer at `region`'s depth may still find material in:
 /// next to the part, within the layer `below`'s shadow grown by three times
 /// `reach` (cutter radius plus radial allowance).
@@ -1079,6 +1109,11 @@ pub struct RoughingOperation<G = SurfaceMesh> {
     /// a band next to the part. See `stepup_layers`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stepup_mm: Option<f64>,
+    /// Heights of flat floors between the top and `floor_z_mm`: each gets a
+    /// layer of its own at `bottom_allowance_mm` over it, cut as a step-up of
+    /// the full layer below. See `layers_above`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub floors_mm: Vec<f64>,
     pub clearance_z_mm: f64,
     pub feed_mm_min: f64,
     pub plunge_mm_min: f64,
@@ -1130,6 +1165,7 @@ impl<G> RoughingOperation<G> {
             floor_z_mm: self.floor_z_mm,
             stepdown_mm: self.stepdown_mm,
             stepup_mm: self.stepup_mm,
+            floors_mm: self.floors_mm,
             clearance_z_mm: self.clearance_z_mm,
             feed_mm_min: self.feed_mm_min,
             plunge_mm_min: self.plunge_mm_min,
@@ -1530,6 +1566,15 @@ impl RoughingPlan {
                     ),
                 ),
                 (
+                    op.floors_mm
+                        .iter()
+                        .all(|&f| f >= op.floor_z_mm && f <= op.top_z_mm),
+                    format!(
+                        "floors_mm {:?} must lie between floor_z_mm {} and top_z_mm {}",
+                        op.floors_mm, op.floor_z_mm, op.top_z_mm
+                    ),
+                ),
+                (
                     op.bottom_allowance_mm >= 0. && op.radial_allowance_mm >= 0.,
                     "allowances must not be negative".into(),
                 ),
@@ -1787,6 +1832,11 @@ impl RoughingPlan {
         // The deepest full layer cut so far: everything above it outside its
         // shadow is already clear when a later layer (or step-up) starts.
         let mut last_full: Option<f64> = None;
+        let floors: Vec<f64> = op
+            .floors_mm
+            .iter()
+            .map(|f| f + op.bottom_allowance_mm + guard)
+            .collect();
         for i in 0..count {
             check(cancel)?;
             let z = (op.top_z_mm - (i + 1) as f64 * op.stepdown_mm).max(floor);
@@ -1805,14 +1855,12 @@ impl RoughingPlan {
                 ));
             }
             depths.push((z, None, last_full));
-            if let Some(stepup) = op.stepup_mm {
-                // Climb back up through this layer's full depth, below the
-                // previous layer (or the material top) and never in air.
-                let above = (op.top_z_mm - i as f64 * op.stepdown_mm).min(material_spec.max_mm[2]);
-                for up in stepup_layers(z, above, stepup, numeric_guard) {
-                    if up + 16. * op.tolerance_mm < material_spec.max_mm[2] {
-                        depths.push((up, Some(z), last_full));
-                    }
+            // Climb back up through this layer's full depth, below the
+            // previous layer (or the material top) and never in air.
+            let above = (op.top_z_mm - i as f64 * op.stepdown_mm).min(material_spec.max_mm[2]);
+            for up in layers_above(z, above, op.stepup_mm, &floors, numeric_guard) {
+                if up + 16. * op.tolerance_mm < material_spec.max_mm[2] {
+                    depths.push((up, Some(z), last_full));
                 }
             }
             last_full = Some(z);
@@ -1908,7 +1956,11 @@ impl RoughingPlan {
                     )),
                 });
             }
-            let band = match step_up_of {
+            // A floor's layer keeps the region of a full layer: its walls are
+            // then cut on the very paths of the layers above, which a shank as
+            // wide as the cutter needs beside them, and it is entered from
+            // wherever they are. What is cut already is left out by the stock.
+            let band = match step_up_of.filter(|_| !floors.contains(&z)) {
                 Some(below) => Some(
                     target
                         .shadow_simplified(
@@ -2786,6 +2838,23 @@ mod simplify_tests {
         }
     }
 
+    #[test]
+    fn floors_and_step_ups_share_the_way_up() {
+        let near = |got: Vec<f64>, want: &[f64]| {
+            assert_eq!(got.len(), want.len(), "{got:?} {want:?}");
+            assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9));
+        };
+        let floors = [12., 40., 4., 12.00001, -3., 10.];
+        // Those between the full layers, once each and in order.
+        near(layers_above(0., 10., None, &floors, 1e-3), &[4.]);
+        near(layers_above(0., 20., None, &floors, 1e-3), &[4., 10., 12.]);
+        // No step is longer than the step-up, and each floor ends one.
+        near(
+            layers_above(0., 20., Some(3.), &floors, 1e-3),
+            &[2., 4., 7., 10., 12., 12. + 8. / 3., 12. + 16. / 3.],
+        );
+        near(layers_above(0., 9., Some(3.), &[], 1e-3), &[3., 6.]);
+    }
     #[test]
     fn step_up_band_of_a_round_shadow_stays_straight_sided_and_unnormalized() {
         // A finely faceted cone: its shadow is round. A round offset of it

@@ -2348,6 +2348,10 @@ class Roughing:
     # Step-up layers: after each full stepdown, climb back up through its depth
     # at most this far apart, cutting only a band next to the part.
     stepup_mm: float | None = None
+    # Heights of flat floors between top_z_mm and floor_z_mm: each is cleared by
+    # a layer of its own, bottom_allowance_mm over it, on the way back up from
+    # the full stepdown below it.
+    floors_mm: tuple = field(default=(), kw_only=True)
     # engagement_front only: a descent into a column the committed sweeps
     # prove clear for the whole tool is rapid down to this far above the
     # proven height, then fed. None: the distance between feed_z_mm (else
@@ -2434,6 +2438,9 @@ class Roughing:
             result.pop('omit_empty_cuts')
         if self.clearing_tolerance_mm is None:
             result.pop('clearing_tolerance_mm')
+        result['floors_mm'] = [float(z) for z in self.floors_mm]
+        if not result['floors_mm']:
+            result.pop('floors_mm')
         if not self.require_part_at_first_depth:
             result.pop('require_part_at_first_depth')
         for key in (

@@ -1365,6 +1365,18 @@ cleared. Further options:
   planning time (4.2 s against 7.6 s). Whether a cutter takes its whole
   depth at the adaptive width is the tool's cutting data, which is the
   caller's.
+- `floors_mm` lists the heights of flat floors between `top_z_mm` and
+  `floor_z_mm`. Full layers step evenly down from the top, so a floor between
+  two of them is left with stock up to a stepdown thick. Each floor listed
+  gets a layer of its own, `bottom_allowance_mm` over it, cut like a step-up
+  layer (and reported as one): after the full layer below it, on the way back
+  up, where that layer kept off the part. Its region is a full layer's, not a
+  band, and what is cut already is left out by the stock. Step-up layers are then spaced
+  between the floors, none farther apart than `stepup_mm`. One operation so
+  clears a part with many floors, where one operation for each floor goes
+  over the same ground, and the same slopes, again. A full layer that ends a
+  little under a floor is a whole layer for little depth: choose
+  `stepdown_mm` so that one ends on the floor instead.
 
 Total roughing depth may exceed the flute length: each deeper layer is
 prepared for its actual increment below the preceding layer, with a reserve

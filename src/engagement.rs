@@ -1067,7 +1067,9 @@ impl EngagementScene {
     ///
     /// A disc with `spare` to the side of its sweep stays in it for as far. A
     /// path at the edge of what was cut has a sliver to spare all along, for
-    /// which `clear_line` tiles the whole edge of its tube. `straight`: on a
+    /// which `clear_line` tiles the whole edge of its tube, so each sweep found
+    /// is followed as far as it holds the disc before others are looked for.
+    /// `straight`: on a
     /// line the distance to a straight sweep's axis is convex, so a sweep that
     /// holds the disc at two places holds it between them.
     #[allow(clippy::too_many_arguments)]
@@ -1095,6 +1097,7 @@ impl EngagementScene {
             let p = at(gone);
             // How far on from here one sweep holds it.
             let mut on: f64 = 0.;
+            let mut holding = vec![];
             let mut stack = IndexStack::new(&self.roots);
             while let Some(id) = stack.pop() {
                 if cancel.is_cancelled() {
@@ -1137,7 +1140,23 @@ impl EngagementScene {
                         }
                     }
                     on = on.max(held - gone);
+                } else {
+                    holding.push((here, s));
                 }
+            }
+            // Followed from here, the one with the most to spare first.
+            holding.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for (here, s) in holding {
+                let (mut to, mut spare_there) = (gone, here);
+                while spare_there >= least_step && to < length && *work > 0 {
+                    *work -= 1;
+                    to += spare_there;
+                    spare_there = spare(s, at(to.min(length)));
+                }
+                if to >= length {
+                    return Ok(true);
+                }
+                on = on.max(to - gone);
             }
             if gone + on >= length {
                 return Ok(true);
@@ -3349,6 +3368,15 @@ mod full_column_tests {
         assert!(round(8.5, 0.3, 1.8, 2.49));
         assert!(!round(8., 0.3, 1.8, 3.01));
         assert!(!round(8.5, 0.3, 1.8, 2.51));
+        // Among many other cuts it is looked for once, not at every step.
+        let mut cuts = vec![([0., 0.], 8., 5.)];
+        cuts.extend((1..60).map(|i| ([f64::from(i) / 20., 0.], 8., 5.)));
+        let at = |gone: f64| [8. * (0.3 + gone / 8.).cos(), 8. * (0.3 + gone / 8.).sin()];
+        assert!(
+            disks(&cuts, 3.)
+                .clear_along(at, 12., false, 2.99, 5., 1e-3, &mut 20_000, &never)
+                .unwrap()
+        );
         // Nothing is said of no path.
         assert!(!round(8., 0.3, 0.3, 2.99));
     }

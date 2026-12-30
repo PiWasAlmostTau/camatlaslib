@@ -40,7 +40,7 @@ the tenth on `fix/swarf-certificate`,
 the eleventh on `fix/trace-breakthrough`,
 the next six on `fix/finishing-gaps`, the next five on `fix/scallop-links`, the next three on
 `fix/waterline-links`, the next five on `fix/scallop-walls`,
-the next on `fix/thin-faces`, the next on `fix/waterline-speed`, the next on `fix/one-wall-at-a-time`, the next on `fix/fillet-ridges` and `fix/fillet-planning`, the next on `fix/ring-ramps`, the next on `fix/tilted-rest`, the next on `fix/ring-gaps`, the next on `fix/quiet-proofs`, the last on `fix/stepup-air`:
+the next on `fix/thin-faces`, the next on `fix/waterline-speed`, the next on `fix/one-wall-at-a-time`, the next on `fix/fillet-ridges` and `fix/fillet-planning`, the next on `fix/ring-ramps`, the next on `fix/tilted-rest`, the next on `fix/ring-gaps`, the next on `fix/quiet-proofs`, the next on `fix/stepup-air`, the last on `fix/roughing-floors`:
 
 | What was wrong | What changed |
 |---|---|
@@ -85,6 +85,7 @@ the next on `fix/thin-faces`, the next on `fix/waterline-speed`, the next on `fi
 | `Scallop` cuts closing passes under a millimetre on their own, hundredths beside a ring, where the nearest way to them crosses a corner | other places on the rings are tried, and one that near is joined directly |
 | `MultiaxisFinish` plans slowly beside walls: each move it is about to halve was first searched for how deep it cuts, and the answer dropped | that is asked only of a move that is not halved again; the path is the same |
 | Adaptive `Roughing` goes round walls it has cut again at every step-up, where they stand askew to the axes: the proof that they are clear ran out of work | the proof goes along the path, from one committed cut to the next |
+| One `Roughing` steps evenly down, so a part with several flat floors needs one for each, and each goes over the same ground and slopes again | `floors_mm`: a layer of its own on each floor, after the full layer below it. The same change follows a cut round a corner, where the proof above still ran out of work |
 
 ## Known and not fixed yet
 
@@ -111,3 +112,7 @@ Worst first, as Atlas meets them:
     validation"): slivers 0.00007 mm long left by its own offsets.
 12. `Flat` takes no bull nose, where `Pocket`, `Contour` and `Facing` do.
 13. `Scallop` inside limits cuts a ragged strip along the foot of a wall as separate slivers, each with its own lift.
+14. Adaptive `Roughing`'s step-ups are refused beside a wall higher than the flutes are long where the shank is as wide as
+    the cutter.
+15. `Facing` cuts its depth twice where the stock's top is a rounding error more than one `stepdown_mm` over the floor.
+16. `Roughing` by offset goes round upright walls again at every step-up.
