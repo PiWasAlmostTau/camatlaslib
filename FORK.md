@@ -87,6 +87,7 @@ the next on `fix/thin-faces`, the next on `fix/waterline-speed`, the next on `fi
 | Adaptive `Roughing` goes round walls it has cut again at every step-up, where they stand askew to the axes: the proof that they are clear ran out of work | the proof goes along the path, from one committed cut to the next |
 | One `Roughing` steps evenly down, so a part with several flat floors needs one for each, and each goes over the same ground and slopes again | `floors_mm`: a layer of its own on each floor, after the full layer below it. The same change follows a cut round a corner, where the proof above still ran out of work |
 | Adaptive clearing slots a neck barely wider than the cutter at the layer's whole depth, as entry motion | it ramps down along the neck first, back and forth at no more than the entry's angle. 0070c962 left the arc into the neck out where it took the whole width only at its end; the commit after 46ada2cb ramps along that too |
+| `Roughing` leaves a slot barely wider than the cutter without a word, where the mesh states an error or the outline was simplified: its play is less than those, so the check for such places never looked there | the layer's report names it in `unentered_areas` as `tighter_than_tolerances`; the paths are the same |
 
 ## Known and not fixed yet
 
@@ -129,5 +130,7 @@ Worst first, as Atlas meets them:
     square rooms (122). Both are leads, at the entry's feed.
 20. `Roughing` with a `RampEntry` refuses the whole run at the first enclosed area too short to ramp in, so a long slot
     beside a short nick stays uncut. With a helix such an area is listed in `unentered_areas` and the rest is cut.
-21. A slot 0.04 mm wider than the cutter is left by `Roughing` without being in `unentered_areas`; only
-    `residual_unresolved_area_mm2` shows it. (20 and 21 are as reported from use, not yet reproduced here.)
+    (As reported from use, not yet reproduced here.)
+21. `Roughing` leaves a slot the cutter fits with less play than the mesh's declared error, and with a radial allowance
+    also one the simplified outline narrows, though there the exact outline would let it in. Both are now listed
+    (`tighter_than_tolerances`), not cut.

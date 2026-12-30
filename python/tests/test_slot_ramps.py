@@ -23,6 +23,11 @@ def rooms(half=10, neck=NECK, solid=False):
     """
     xs, ys = (-half - 40, -half - 24, -half, half, half + 24, half + 40), (-20, -16, -neck / 2, neck / 2, 16, 20)
     low = {(2, 2)} if solid else {(i, j) for i in (1, 3) for j in (1, 2, 3)} | {(2, 2)}
+    return block(xs, ys, low)
+
+
+def block(xs, ys, low):
+    """A block over the lines `xs` and `ys`, down to 10 in the fields `low` between them."""
     height = {(i, j): FLOOR if (i, j) in low else TOP for i in range(5) for j in range(5)}
     quads = []
     for (i, j), h in height.items():

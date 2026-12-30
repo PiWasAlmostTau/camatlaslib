@@ -470,6 +470,8 @@ pub(crate) struct EntryFitOptions {
     pub starting_work: usize,
     pub policy: EntryPolicy,
 }
+/// See `UnenteredArea::reason`: found when a roughing level is done.
+pub(crate) const TIGHTER_THAN_TOLERANCES: &str = "tighter_than_tolerances";
 /// The start of `fit_entries`'s refusal when a component has no entry.
 pub(crate) const NO_ENTRY: &str = "no source-admitted entry/route";
 
@@ -492,9 +494,13 @@ pub struct UnenteredArea {
     /// `no_helix_allowed`: the same, with an entry that allows no helix.
     /// `tighter_than_planner_resolves`: the cutter fits with less play than
     /// the engagement front's steering grid works in.
+    /// `tighter_than_tolerances`: by the part as given the cutter fits, but
+    /// with less play than the errors its walls are known to
+    /// (`EngagementFrontPlan::list_tight_areas`).
     pub reason: &'static str,
     /// A tool-centre position in the area, and the extent of the tool
-    /// centres the cutter fits at around it.
+    /// centres the cutter fits at around it (for `tighter_than_tolerances`
+    /// to within the grid and those errors).
     pub at_mm: Point,
     pub min_mm: Point,
     pub max_mm: Point,
@@ -504,7 +510,8 @@ pub struct UnenteredArea {
     pub radii_tried_mm: Vec<f64>,
     /// What the planner needs there and what the area leaves: a helix
     /// radius, or for `tighter_than_planner_resolves` the play
-    /// between the cutter and the walls on each side.
+    /// between the cutter and the walls on each side (at least what the
+    /// errors take, for `tighter_than_tolerances`).
     pub needed_mm: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub available_mm: Option<f64>,

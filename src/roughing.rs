@@ -19,7 +19,7 @@ use crate::{
 use robust::{Coord, orient2d};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 mod engagement_front;
 pub(crate) mod parallel;
@@ -58,6 +58,8 @@ pub struct ShadowReport {
 pub struct RoughingShadow {
     pub region: PlanarRegion,
     pub report: ShadowReport,
+    /// The exact shadow, where `region` is a simplified one.
+    pub(crate) exact: Option<Arc<PlanarRegion>>,
 }
 pub struct PreparedRoughingTarget {
     mesh: SurfaceMesh,
@@ -525,6 +527,7 @@ impl PreparedRoughingTarget {
         };
         let exact_vertices = count_vertices(&region);
         let mut simplified = None;
+        let mut exact = None;
         if simplify_mm > 0. && !region.components.is_empty() {
             match simplify_shadow(
                 &region,
@@ -552,7 +555,7 @@ impl PreparedRoughingTarget {
                         exact_vertices,
                         reason: None,
                     });
-                    region = r;
+                    exact = Some(Arc::new(std::mem::replace(&mut region, r)));
                 }
                 Err(e) => {
                     simplified = Some(SimplifiedShadow {
@@ -587,7 +590,11 @@ impl PreparedRoughingTarget {
             boolean_operations: unions,
             boundary_error_mm: region.boundary_error_mm,
         };
-        Ok(RoughingShadow { region, report })
+        Ok(RoughingShadow {
+            region,
+            report,
+            exact,
+        })
     }
 }
 
@@ -857,7 +864,11 @@ impl PreparedRoughingTarget {
             boolean_operations: 1,
             boundary_error_mm: region.boundary_error_mm,
         };
-        Ok(RoughingShadow { region, report })
+        Ok(RoughingShadow {
+            region,
+            report,
+            exact: None,
+        })
     }
 }
 
@@ -1274,6 +1285,8 @@ struct LayerShape {
     /// None: the layer has nothing to remove.
     region: Option<PlanarRegion>,
     shadow: ShadowReport,
+    /// See `RoughingShadow::exact`.
+    exact: Option<Arc<PlanarRegion>>,
     /// The stock envelope the layer is planned in: its top is the stock's
     /// while the flutes span it, and just above the full layer before it
     /// deeper down.
@@ -2032,6 +2045,7 @@ impl RoughingPlan {
             Ok(LayerShape {
                 region,
                 shadow: shadow.report,
+                exact: shadow.exact,
                 spec: layer_spec,
                 entry_margin_mm: deep_entry_margin,
                 work,
@@ -2133,7 +2147,9 @@ impl RoughingPlan {
                     .with_motion_options(front)
                     // The walls are left with the allowance asked
                     // for, not with the cusps between pass ends.
-                    .with_wall_runs(true),
+                    .with_wall_runs(true)
+                    // (A side goes in by the tolerance to twice that.)
+                    .with_exact_shadow(shape.exact.clone(), 2. * contour),
                 )),
             };
             if let (Some((feed, radius)), LayerPlan::Pocket(p)) = (exterior_link, &mut plan) {

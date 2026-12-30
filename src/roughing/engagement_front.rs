@@ -28,7 +28,7 @@ use crate::{
     entry::{EntryPolicy, PocketEntry},
     heights::Heights,
     motion::{Curve, Event, Motion, MoveKind, Vec3},
-    planar::Boundary,
+    planar::{Boundary, PlanarRegion},
     pocket::{PocketOperation, PocketPlan, ResidualStatus, Stroke},
     stock::{CancelSignal, ClearanceCursor, Stock, StockSpec},
     tool::ToolAssembly,
@@ -42,6 +42,7 @@ use serde::Serialize;
 use std::{
     collections::VecDeque,
     f64::consts::{PI, TAU},
+    sync::Arc,
 };
 
 const DENSE_CELLS: usize = 64_000_000;
@@ -169,6 +170,64 @@ impl Grid {
     }
 }
 
+/// The place near `from` (within two `step`s) with the most room to `edges`
+/// among those that `holds`, by a local search, and that room, counted up to
+/// four `step`s over `wanted`; None where it is far less than `wanted`.
+fn roomiest_near(
+    from: Point,
+    step: f64,
+    wanted: f64,
+    edges: &[Stroke],
+    holds: impl Fn(Point) -> bool,
+) -> Option<(Point, f64)> {
+    let to = |p: Point, e: &Stroke| match e.arc {
+        None => crate::pocket::point_segment(p, e.a, e.b),
+        Some(_) => crate::pocket::point_arc(p, *e),
+    };
+    // Those that bound the room at any place tried.
+    let mut close: Vec<&Stroke> = vec![];
+    for e in edges {
+        let d = to(from, e);
+        if d < wanted - 2. * step {
+            return None;
+        }
+        if d <= wanted + 6. * step {
+            close.push(e);
+        }
+    }
+    let room = |p: Point| {
+        let least = close.iter().map(|e| to(p, e)).fold(f64::INFINITY, f64::min);
+        least.min(wanted + 4. * step)
+    };
+    let mut best = holds(from).then(|| (from, room(from)));
+    let mut reach = step / 2.;
+    while reach > step * 1e-5 {
+        let (p, had) = best.unwrap_or((from, f64::NEG_INFINITY));
+        let mut better = None;
+        for i in -1..=1 {
+            for j in -1..=1 {
+                let q = [p[0] + i as f64 * reach, p[1] + j as f64 * reach];
+                let off = (q[0] - from[0]).abs().max((q[1] - from[1]).abs());
+                if off <= 2. * step && holds(q) {
+                    let r = room(q);
+                    if r > better.map_or(had, |(_, r)| r) {
+                        better = Some((q, r));
+                    }
+                }
+            }
+        }
+        match better {
+            Some(_) => best = better,
+            None => reach /= 2.,
+        }
+    }
+    best
+}
+/// Points along a stroke, both ends with them, at most `step` apart.
+fn stroke_points(s: Stroke, step: f64) -> impl Iterator<Item = Point> {
+    let steps = (crate::profiles::stroke_length(&s) / step).ceil().max(1.) as usize;
+    (0..=steps).map(move |i| crate::profiles::stroke_point(&s, i as f64 / steps as f64))
+}
 /// `x.floor()` and `x.ceil()`, to the bit, without the library call (this
 /// build targets processors without a rounding instruction): through the
 /// whole number below 2^52 in size, where the conversion is exact; the
@@ -3238,6 +3297,9 @@ pub(crate) struct EngagementFrontPlan {
     /// it, and how many unentered areas they had.
     left_mm2: [f64; 3],
     unentered_before: usize,
+    /// The part's exact shadow, where the region was made with a simplified
+    /// one, and how far that may stand out from it (mm, `list_tight_areas`).
+    exact_shadow: Option<(Arc<PlanarRegion>, f64)>,
     /// Where the level leaves the cutter (`leave_for_next`).
     leave: Leave,
     /// The cutter's true position while the level is entered from the one
@@ -3500,6 +3562,7 @@ impl EngagementFrontPlan {
             left_outside_mm2: 0.,
             left_mm2: [0.; 3],
             unentered_before: 0,
+            exact_shadow: None,
             leave: Leave::default(),
             rise_from: None,
             at_wall: false,
@@ -3935,6 +3998,7 @@ impl EngagementFrontPlan {
             return Ok(false);
         }
         self.left_mm2 = self.count_left(cancel)?;
+        self.list_tight_areas(cancel)?;
         self.unentered_before = self.report.unentered_areas.len();
         self.window += 1;
         self.layer = None;
@@ -4061,6 +4125,7 @@ impl EngagementFrontPlan {
         if self.report.geometric_residual_status == ResidualStatus::Pending {
             if self.layer.is_some() {
                 let mut left = self.count_left(cancel)?;
+                self.list_tight_areas(cancel)?;
                 left[2] += self.left_outside_mm2;
                 self.report.residual_reachable_area_mm2 = Some(left[0]);
                 self.report.residual_unresolved_area_mm2 = Some(left[1]);
@@ -8518,6 +8583,16 @@ impl EngagementFrontPlan {
         self.refuse_unentered = on;
         self
     }
+    /// The region was made with a simplified shadow, up to `grown_mm` out
+    /// from this one (None: with the exact one).
+    pub(crate) fn with_exact_shadow(
+        mut self,
+        exact: Option<Arc<PlanarRegion>>,
+        grown_mm: f64,
+    ) -> Self {
+        self.exact_shadow = exact.map(|exact| (exact, grown_mm));
+        self
+    }
     /// Whether the cutter fits anywhere in the level's region (the exact
     /// cutter-centre region of the guide plan).
     pub(crate) fn cutter_fits(&self) -> bool {
@@ -8530,7 +8605,9 @@ impl EngagementFrontPlan {
         if self.report.motions > 0 {
             return None;
         }
-        Some(self.report.unentered_areas.first()?.message(&self.op.id))
+        let mut areas = self.report.unentered_areas.iter();
+        let area = areas.find(|a| a.reason != crate::entry::TIGHTER_THAN_TOLERANCES)?;
+        Some(area.message(&self.op.id))
     }
     /// Whether the level would be refused for an area no entry reaches if it
     /// started on this stock, before the operation makes its first motion.
@@ -8729,20 +8806,7 @@ impl EngagementFrontPlan {
         // Per cell: 1 in an area with an allowed centre, 2 in one without.
         let mut area = vec![0u8; g.nx * g.ny];
         for s in self.guides.guide_strokes() {
-            let steps = (crate::profiles::stroke_length(s) / g.c).ceil().max(1.) as usize;
-            for i in 0..=steps {
-                let t = i as f64 / steps as f64;
-                let p = match s.arc {
-                    None => [
-                        s.a[0] + t * (s.b[0] - s.a[0]),
-                        s.a[1] + t * (s.b[1] - s.a[1]),
-                    ],
-                    Some((c, sweep)) => {
-                        let angle = (s.a[1] - c[1]).atan2(s.a[0] - c[0]) + t * sweep;
-                        let radius = (s.a[0] - c[0]).hypot(s.a[1] - c[1]);
-                        [c[0] + radius * angle.cos(), c[1] + radius * angle.sin()]
-                    }
-                };
+            for p in stroke_points(*s, g.c) {
                 let Some((ci, cj)) = g.cell(p) else { continue };
                 let k = g.idx(ci, cj);
                 if !layer.material(k) || layer.reachable[k] || area[k] != 0 {
@@ -8799,6 +8863,140 @@ impl EngagementFrontPlan {
             }
         }
         Ok(found)
+    }
+
+    /// When a level (or a window of it) is done: list the places the cutter
+    /// fits at by the part as given, still under stock, that no centre of the
+    /// planner reaches. The guide strokes `unresolved_areas` starts from do
+    /// not go there: they keep the region's boundary error clear of the walls
+    /// too (a mesh's declared error), and the walls of a simplified region
+    /// stand inside the part's. A slot with less play than that is no place
+    /// to cut, but was left without a word.
+    ///
+    /// The room is measured there, to the exact shadow's own edges, and not
+    /// taken from an offset of it: in a gap of just the cutter's width that
+    /// touches itself, and beside a finely faceted wall it often cannot be
+    /// made. Only listed: a pocket operation is not refused for it, nor is
+    /// roughing that cuts nothing else.
+    fn list_tight_areas(&mut self, cancel: &impl CancelSignal) -> Result<(), String> {
+        let Some(layer) = self.layer.as_ref().filter(|_| !self.refuse_unentered) else {
+            return Ok(());
+        };
+        layer.room_init(cancel)?;
+        let g = layer.g;
+        let clear = self.r + self.op.radial_allowance_mm;
+        let grown = self.exact_shadow.as_ref().map_or(0., |(_, grown)| *grown);
+        // Centres the cutter may fit at (a cell's room is known to about the
+        // cell's size), cut or not: a slot crossed by a cut is one area.
+        let near = |k: usize| {
+            layer.inside[k]
+                && !layer.reachable[k]
+                && layer.room()[k] as f64 >= clear - grown - 2. * g.c
+        };
+        let left = |k: usize| near(k) && layer.material(k) && self.window_holds(g.center(k));
+        let source = self.guides.source_region().definition();
+        // (Made for the first such place: most levels have none.)
+        let mut walls: Option<(Vec<Stroke>, Option<crate::limits::PreparedLimits>)> = None;
+        let mut seen = vec![false; layer.inside.len()];
+        let mut found: Vec<crate::entry::UnenteredArea> = vec![];
+        for start in 0..layer.inside.len() {
+            if start.is_multiple_of(8192) && cancel.is_cancelled() {
+                return Err("engagement_front report cancelled".into());
+            }
+            if seen[start] || !left(start) {
+                continue;
+            }
+            let (mut low, mut high) = (g.center(start), g.center(start));
+            let mut cells = vec![];
+            let mut open = vec![start];
+            seen[start] = true;
+            while let Some(k) = open.pop() {
+                let q = g.center(k);
+                low = [low[0].min(q[0]), low[1].min(q[1])];
+                high = [high[0].max(q[0]), high[1].max(q[1])];
+                cells.push(k);
+                g.for_neighbours(k, |m| {
+                    if !seen[m] && near(m) {
+                        seen[m] = true;
+                        open.push(m);
+                    }
+                });
+            }
+            cells.sort_unstable();
+            let listed = self.report.unentered_areas.iter().any(|a| {
+                let at = g.cell(a.at_mm).map(|(i, j)| g.idx(i, j));
+                at.is_some_and(|k| cells.binary_search(&k).is_ok())
+            });
+            if listed {
+                continue;
+            }
+            let (edges, limits) = match &walls {
+                Some(walls) => walls,
+                None => {
+                    // The region has the limits in it, the shadow has not.
+                    let shadow = self.exact_shadow.as_ref().map(|(shadow, _)| &**shadow);
+                    let limits = self.op.limits.as_ref().filter(|_| shadow.is_some());
+                    let limits = limits.and_then(|limits| {
+                        // (Taken by the region before: they can be prepared.)
+                        let tolerance = self.op.tolerance_mm;
+                        crate::limits::PreparedLimits::new(limits, clear, tolerance).ok()
+                    });
+                    let parts = shadow.unwrap_or(source).components.iter();
+                    let rings = parts.flat_map(|c| std::iter::once(&c.outer).chain(&c.holes));
+                    walls.insert((rings.flat_map(Stroke::from_boundary).collect(), limits))
+                }
+            };
+            let allowed = |p: Point| {
+                limits
+                    .as_ref()
+                    .is_none_or(|limits| limits.margin(p, self.z, true).is_ok_and(|m| m >= 0.))
+            };
+            // A finely meshed part has very many, and each cell asks them all.
+            let pad = clear + 8. * g.c;
+            let edges: Vec<Stroke> = edges
+                .iter()
+                .filter(|e| {
+                    let reach = e.arc.map_or(0., |(c, _)| {
+                        2. * metallic::hypot(e.a[0] - c[0], e.a[1] - c[1])
+                    });
+                    (0..2).all(|i| {
+                        e.a[i].min(e.b[i]) - reach <= high[i] + pad
+                            && e.a[i].max(e.b[i]) + reach >= low[i] - pad
+                    })
+                })
+                .copied()
+                .collect();
+            let mut at = None;
+            for &k in cells.iter().filter(|&&k| left(k)) {
+                if cancel.is_cancelled() {
+                    return Err("engagement_front report cancelled".into());
+                }
+                let holds = |p: Point| {
+                    let cell = g.cell(p).map(|(i, j)| g.idx(i, j));
+                    cell.is_some_and(left) && allowed(p)
+                };
+                at = roomiest_near(g.center(k), g.c, clear, &edges, holds);
+                // More than a hair: the cutter does not fit a gap of its size.
+                if at.is_some_and(|(_, room)| room >= clear + 16. * self.op.tolerance_mm) {
+                    break;
+                }
+                at = None;
+            }
+            let Some((p, _)) = at else { continue };
+            found.push(crate::entry::UnenteredArea {
+                reason: crate::entry::TIGHTER_THAN_TOLERANCES,
+                at_mm: p,
+                min_mm: low,
+                max_mm: high,
+                level_z_mm: self.z,
+                cutter_radius_mm: self.r,
+                radii_tried_mm: vec![],
+                needed_mm: grown + source.boundary_error_mm + 17. * self.op.tolerance_mm,
+                available_mm: None,
+            });
+        }
+        self.report.unentered_areas.extend(found);
+        Ok(())
     }
 
     /// Enclosed material: helix down at the most open reachable point.

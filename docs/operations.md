@@ -1234,7 +1234,13 @@ the notch between them is sharp, reported as a `seam_closing` of half that.
     (`no_helix_fits`, `no_helix_allowed` or
     `tighter_than_planner_resolves`), `at_mm`, the extent of its tool
     centres (`min_mm`, `max_mm`), `level_z_mm`, `cutter_radius_mm`,
-    `radii_tried_mm`, `needed_mm` and `available_mm`. Its stock is in the
+    `radii_tried_mm`, `needed_mm` and `available_mm`. When the layer is
+    done, places still under stock that the cutter fits by the part as given,
+    but with less play than the errors the walls are known to (the mesh's
+    declared error, and `contour_tolerance_mm` where the outline was
+    simplified), are added as `tighter_than_tolerances`: no path is proven
+    there with any entry, and it would take at least `needed_mm` of play a
+    side. The stock of all these areas is in the
     layer's residual area, which counts all the stock left in the layer's
     region (the three parts described for `AdaptivePocket`). A layer whose
     region the cutter fits nowhere in says so in its diagnostics, as a
